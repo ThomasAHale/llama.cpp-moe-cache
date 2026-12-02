@@ -3814,12 +3814,15 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     plan_ids.push_back(pimpl->sg_pend[j].e);
                     ++j;
                 }
-                if ((size_t) il < pimpl->sg_hits.size()) {
-                    plan_ids.insert(plan_ids.end(), pimpl->sg_hits[il].begin(), pimpl->sg_hits[il].end());
-                    pimpl->sg_hits[il].clear();
-                }
                 auto & l = pimpl->layers[il];
                 auto & g = pimpl->groups[l.ig];
+                if ((size_t) il < pimpl->sg_hits.size()) {
+                    const int32_t * slots = (const int32_t *) l.slot_map->data;
+                    for (int32_t he : pimpl->sg_hits[il]) {
+                        if (slots[he] < g.n_slots) { plan_ids.push_back(he); }
+                    }
+                    pimpl->sg_hits[il].clear();
+                }
                 ggml_backend_t b = pimpl->devices[g.id].backend;
                 const int64_t delta_tok = std::max<int64_t>(1, pimpl->sg_refresh_n);
                 if (g.lru.plan(il, plan_ids.data(), plan_ids.size(), delta_tok, (int32_t) plan_ids.size(), pimpl->n_zero,
@@ -3884,10 +3887,19 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
                     if (pimpl->sg_hits[hl].empty()) { continue; }
                     const int32_t ig = pimpl->layers[hl].ig;
                     if (ig >= 0) {
-                        std::vector<moe_cache_lru::fill> dummy_f, dummy_c;
-                        size_t dummy_h = 0;
-                        pimpl->groups[ig].lru.plan((int32_t) hl, pimpl->sg_hits[hl].data(), pimpl->sg_hits[hl].size(),
-                            delta_tok, 0, pimpl->n_zero, [](size_t) { return (size_t) 0; }, dummy_f, dummy_c, dummy_h);
+                        auto & g = pimpl->groups[ig];
+                        const int32_t * slots = (const int32_t *) pimpl->layers[hl].slot_map->data;
+                        std::vector<int32_t> live_hits;
+                        live_hits.reserve(pimpl->sg_hits[hl].size());
+                        for (int32_t he : pimpl->sg_hits[hl]) {
+                            if (slots[he] < g.n_slots) { live_hits.push_back(he); }
+                        }
+                        if (!live_hits.empty()) {
+                            std::vector<moe_cache_lru::fill> dummy_f, dummy_c;
+                            size_t dummy_h = 0;
+                            g.lru.plan((int32_t) hl, live_hits.data(), live_hits.size(),
+                                delta_tok, 0, pimpl->n_zero, [](size_t) { return (size_t) 0; }, dummy_f, dummy_c, dummy_h);
+                        }
                     }
                     pimpl->sg_hits[hl].clear();
                 }

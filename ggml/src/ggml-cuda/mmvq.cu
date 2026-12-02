@@ -1252,6 +1252,45 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
     float tmp_up[4]   = {0.0f, 0.0f, 0.0f, 0.0f};
     float tmp_gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 
+    if constexpr (type == GGML_TYPE_Q3_K) {
+        if (shared_expert && fusion.shared_q4_k) {
+            constexpr int qi4  = QI4_K;
+            constexpr int vdr4 = VDR_Q4_K_Q8_1_MMVQ;
+            constexpr int blocks_per_iter4 = vdr4 * WARP_SIZE / qi4;
+            const int blocks_per_row4 = ncols_x / QK_K;
+            const int kbx_off4 = (row0 + 4 * warp) * blocks_per_row4;
+            for (int kbx = lane / (qi4 / vdr4); kbx < blocks_per_row4; kbx += blocks_per_iter4) {
+                const int kby = kbx * (QK_K / QK8_1);
+                const int kqs = vdr4 * (lane % (qi4 / vdr4));
+                const block_q8_1 * bq8_1 = &y[kby];
+                const int bq8_offset = QR4_K * ((kqs / 2) / (QI8_1 / 2));
+                const int q8_off = (kqs / 2) % 4;
+                int u[2 * QR4_K];
+                float d8[QR4_K];
+                float m8[QR4_K];
+#pragma unroll
+                for (int ii = 0; ii < QR4_K; ++ii) {
+                    const block_q8_1 * bq8i = bq8_1 + bq8_offset + ii;
+                    d8[ii] = __low2float(bq8i->ds);
+                    const int * q8 = (const int *) bq8i->qs + q8_off;
+                    const int u0 = q8[0];
+                    const int u1 = q8[4];
+                    u[2 * ii + 0] = u0;
+                    u[2 * ii + 1] = u1;
+                    const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+                    m8[ii] = d8[ii] * (float) dot2;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int kbxi = kbx_off4 + i * blocks_per_row4 + kbx;
+                    tmp_up[i]   += vec_dot_q4_K_q8_1_preloaded(vx,    kbxi, kqs, u, d8, m8);
+                    tmp_gate[i] += vec_dot_q4_K_q8_1_preloaded(vgate, kbxi, kqs, u, d8, m8);
+                }
+            }
+            goto id6_q8_1_epilogue;
+        }
+    }
+
     for (int kbx = lane / (qi / vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk / QK8_1);
         const int kqs = vdr * (lane % (qi / vdr));
@@ -1303,6 +1342,7 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
         }
     }
 
+id6_q8_1_epilogue:
     __shared__ float s_out[QK8_1];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -2249,7 +2289,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (WARP_SIZE == QK8_1 && ids != nullptr && ncols_dst == 1 && ne3 == 1 && ne13 == 1 && ne12 == 1 &&
         fusion != nullptr && fusion->gate != nullptr && fusion->shared_up != nullptr &&
         fusion->shared_gate != nullptr && fusion->shared_dst != nullptr &&
-        fusion->shared_up->type == src0->type &&
+        (fusion->shared_up->type == src0->type || fusion_local.shared_q4_k) &&
         !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
         !fusion->moe_weights && fusion->multi_n <= 1 &&
         (src0->type == GGML_TYPE_Q3_K || src0->type == GGML_TYPE_Q4_K) &&
