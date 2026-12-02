@@ -2286,7 +2286,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     // Fast path: FUSED_MUL_MAT_ID_6 (routed + shared up/gate/GLU, ncols_dst == 1) with inline Q8_1 cache output
-    if (WARP_SIZE == QK8_1 && ids != nullptr && ncols_dst == 1 && ne3 == 1 && ne13 == 1 && ne12 == 1 &&
+    if (WARP_SIZE == QK8_1 && ids != nullptr && ncols_dst == 1 && nchannels_dst >= 8 && ne3 == 1 && ne13 == 1 && ne12 == 1 &&
         fusion != nullptr && fusion->gate != nullptr && fusion->shared_up != nullptr &&
         fusion->shared_gate != nullptr && fusion->shared_dst != nullptr &&
         (fusion->shared_up->type == src0->type || fusion_local.shared_q4_k) &&
