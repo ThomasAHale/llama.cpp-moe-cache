@@ -37,7 +37,7 @@ struct gdn_raw_ab_args {
 };
 
 template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, typename state_in_t = float, typename state_out_t = float, int cols_per_warp = gdn_cols_per_warp>
-__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 4)
+__global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 8)
 gated_delta_net_cuda(const float * q,
                                      const float * k,
                                      const float * v,
