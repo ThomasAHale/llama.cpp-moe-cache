@@ -1551,7 +1551,7 @@ struct ggml_backend_cuda_context {
         bool         valid           = false;
         bool         populated_in_op = false; // prevents post-fusion self-invalidation
     };
-    static constexpr int Q8_1_CACHE_SLOTS = 2;
+    static constexpr int Q8_1_CACHE_SLOTS = 4;
     q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS][Q8_1_CACHE_SLOTS];
     int              q8_1_cache_mru[GGML_CUDA_MAX_STREAMS] = {};
     uint32_t *       router_done_cnt[GGML_CUDA_MAX_STREAMS] = {};
@@ -1569,21 +1569,27 @@ struct ggml_backend_cuda_context {
         return ptr;
     }
 
-    int pick_q8_1_cache_slot(const void * src_data = nullptr) const {
+    int pick_q8_1_cache_slot(const void * src_data = nullptr, int avoid0 = -1, int avoid1 = -1) const {
         const auto & slots = q8_1_cache[curr_stream_no];
         if (src_data != nullptr) {
             for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
-                if (slots[k].valid && slots[k].src_data == src_data) {
+                if (k != avoid0 && k != avoid1 && slots[k].valid && slots[k].src_data == src_data) {
                     return k;
                 }
             }
         }
         for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
-            if (!slots[k].valid) {
+            if (k != avoid0 && k != avoid1 && !slots[k].valid) {
                 return k;
             }
         }
-        return 1 - q8_1_cache_mru[curr_stream_no];
+        for (int off = 1; off <= Q8_1_CACHE_SLOTS; ++off) {
+            const int k = (q8_1_cache_mru[curr_stream_no] + off) % Q8_1_CACHE_SLOTS;
+            if (k != avoid0 && k != avoid1) {
+                return k;
+            }
+        }
+        return 0;
     }
 
     void * ensure_q8_1_cache_buf(size_t needed, cudaStream_t stream, int slot) {
@@ -1687,6 +1693,9 @@ struct ggml_cuda_mm_fusion_args_device {
     const float * moe_weights = nullptr;
     const float * moe_expert_scale = nullptr;
     uint32_t      moe_n_experts = 0;
+    // Inline Q8_1 cache outputs for FUSED_MUL_MAT_ID_6 (routed + shared)
+    block_q8_1 *  q8_1_dst        = nullptr;
+    block_q8_1 *  shared_q8_1_dst = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {
