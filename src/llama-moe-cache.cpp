@@ -1532,7 +1532,7 @@ struct llama_moe_cache::impl {
             };
             static const bool edge_keep_ends_grp = [] {
                 const char * v = getenv("LLAMA_MOE_CACHE_EDGE_QUANT");
-                return v && (strcmp(v, "q2_k_gu_keep_ends") == 0 || strcmp(v, "q3_k_keep_ends") == 0);
+                return v && (strcmp(v, "q2_k_gu_keep_ends") == 0 || strcmp(v, "q3_k_keep_ends") == 0 || strcmp(v, "q3_k_gu_q4d_ends") == 0);
             }();
             auto tier_of = [&](int32_t l) -> int {
                 const bool s = is_supergraph_layer(l);
@@ -1599,7 +1599,8 @@ struct llama_moe_cache::impl {
             const char * v = getenv("LLAMA_MOE_CACHE_EDGE_QUANT");
             if (!v || !*v) { return GGML_TYPE_COUNT; }
             if (strcmp(v, "q4_k") == 0) { return GGML_TYPE_Q4_K; }
-            if (strcmp(v, "q3_k") == 0 || strcmp(v, "q3_k_gu") == 0 || strcmp(v, "q3_k_keep_ends") == 0) { return GGML_TYPE_Q3_K; }
+            if (strcmp(v, "q3_k") == 0 || strcmp(v, "q3_k_gu") == 0 || strcmp(v, "q3_k_keep_ends") == 0 ||
+                strcmp(v, "q3_k_gu_q4d") == 0 || strcmp(v, "q3_k_gu_q4d_ends") == 0) { return GGML_TYPE_Q3_K; }
             if (strcmp(v, "iq3_xxs") == 0 || strcmp(v, "iq3_xxs_gu") == 0) { return GGML_TYPE_IQ3_XXS; }
             if (strcmp(v, "iq2_s") == 0 || strcmp(v, "iq2_s_gu") == 0) { return GGML_TYPE_IQ2_S; }
             if (strcmp(v, "q2_k") == 0 || strcmp(v, "q2_k_gu") == 0 || strcmp(v, "q2_k_gu_keep_ends") == 0) { return GGML_TYPE_Q2_K; }
@@ -1610,6 +1611,8 @@ struct llama_moe_cache::impl {
             if (v && (strcmp(v, "q3_k_gu") == 0 || strcmp(v, "iq3_xxs_gu") == 0)) { return 2; } // gate+up quant, down native
             if (v && (strcmp(v, "q2_k_gu") == 0 || strcmp(v, "q2_k_gu_keep_ends") == 0)) { return 1; } // gate+up Q2_K, down Q3_K
             if (v && strcmp(v, "iq2_s_gu") == 0) { return 3; } // gate+up IQ2_S, down IQ3_XXS
+            if (v && strcmp(v, "q3_k_gu_q4d") == 0) { return 4; } // gate+up Q3_K, down Q4_K (all edge layers)
+            if (v && strcmp(v, "q3_k_gu_q4d_ends") == 0) { return 5; } // gate+up Q3_K, down Q4_K on L0/Llast only
             return 0;
         }();
         const bool edge_keep_ends = [] {
@@ -1633,14 +1636,17 @@ struct llama_moe_cache::impl {
         if (sg_quant_bt != GGML_TYPE_COUNT)   { ggml_quantize_init(sg_quant_bt); }
         if (edge_quant_bt != GGML_TYPE_COUNT) { ggml_quantize_init(edge_quant_bt); }
         if (sg_quant_gu_mode == 3 || edge_quant_gu_mode == 3) { ggml_quantize_init(GGML_TYPE_IQ3_XXS); }
+        if (edge_quant_gu_mode == 4 || edge_quant_gu_mode == 5) { ggml_quantize_init(GGML_TYPE_Q4_K); }
         auto bank_type_for = [&](const group & g, const ggml_tensor * t) -> ggml_type {
             const int32_t l0 = g.layers[0];
             if (edge_quant_bt != GGML_TYPE_COUNT && !is_supergraph_layer(l0) &&
                 !(edge_keep_ends && (l0 == 0 || l0 == (int32_t) model.layers.size() - 1)) &&
                 (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K)) {
                 const bool is_down = (t == model.layers[l0].ffn_down_exps);
+                const bool is_end_layer = (l0 == 0 || l0 == (int32_t) model.layers.size() - 1);
                 const ggml_type bt = (is_down && edge_quant_gu_mode == 2) ? t->type :
                                      (is_down && edge_quant_gu_mode == 3) ? GGML_TYPE_IQ3_XXS :
+                                     (is_down && (edge_quant_gu_mode == 4 || (edge_quant_gu_mode == 5 && is_end_layer))) ? GGML_TYPE_Q4_K :
                                      (is_down && edge_quant_gu_mode == 1) ? GGML_TYPE_Q3_K : edge_quant_bt;
                 if (t->ne[0] % ggml_blck_size(bt) == 0) {
                     return bt;
