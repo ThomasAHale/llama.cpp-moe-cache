@@ -672,7 +672,8 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
                     }
                 }
                 if (config.with_norm) { wt_sum = kept; }
-            } else if (config.tau_mass_rel > 0.0f) {
+            } else if (config.tau_mass_rel > 0.0f &&
+                       !(config.easy_w0 > 0.0f && topk_total > 0.0f && s_out_wt[0] < config.easy_w0 * topk_total)) {
                 const float target = config.tau_mass_rel * topk_total;
                 const int   kmin   = config.k_min > 0 ? config.k_min : 1;
                 float kept = 0.0f;
@@ -694,7 +695,7 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
         if constexpr (has_bias) {
             if (config.missed_mass_alpha > 0.0f && m_true > 0.0f) {
                 const float eff_m = (pre_prune_wt > 0.0f) ? (m_true * (wt_sum / pre_prune_wt)) : m_true;
-                denom = (1.0f - config.missed_mass_alpha) * wt_sum + config.missed_mass_alpha * eff_m + config.norm_bias;
+                denom = fmaxf((1.0f - config.missed_mass_alpha) * wt_sum + config.missed_mass_alpha * eff_m, 6.103515625e-5f) + config.norm_bias;
             } else {
                 denom = fmaxf(wt_sum, clamp_val) + config.norm_bias;
             }

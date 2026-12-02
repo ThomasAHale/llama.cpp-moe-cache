@@ -2365,7 +2365,9 @@ struct llama_moe_cache::impl {
                 for (int32_t e = 0; e < n_expert_model; ++e) {
                     if (const uint32_t c = cnt[(size_t) il*n_expert_model + e]; c > 0) {
                         const int32_t key = g.lru.make_key(il, e);
-                        g.lru.crf[key]      = crf_max*(float) c*(float) n_expert_used/(float) sum;
+                        const float crf_val = crf_max*(float) c*(float) n_expert_used/(float) sum;
+                        // Cap SG .mcp seed CRF so newly admitted task experts aren't immediately evicted by stale profile slots
+                        g.lru.crf[key]      = is_supergraph_layer(il) ? std::min(4.0f, crf_val) : crf_val;
                         g.lru.last_use[key] = 0;
                     }
                 }
@@ -3876,6 +3878,19 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs) {
             }
             pimpl->sg_commit_pos = idx;
             if (pimpl->sg_commit_pos >= pimpl->sg_pend.size()) {
+                // Promote hit-only SG layers too so their LRU clocks advance uniformly and don't starve/immortalize
+                const int64_t delta_tok = std::max<int64_t>(1, pimpl->sg_refresh_n);
+                for (size_t hl = 0; hl < pimpl->sg_hits.size(); ++hl) {
+                    if (pimpl->sg_hits[hl].empty()) { continue; }
+                    const int32_t ig = pimpl->layers[hl].ig;
+                    if (ig >= 0) {
+                        std::vector<moe_cache_lru::fill> dummy_f, dummy_c;
+                        size_t dummy_h = 0;
+                        pimpl->groups[ig].lru.plan((int32_t) hl, pimpl->sg_hits[hl].data(), pimpl->sg_hits[hl].size(),
+                            delta_tok, 0, pimpl->n_zero, [](size_t) { return (size_t) 0; }, dummy_f, dummy_c, dummy_h);
+                    }
+                    pimpl->sg_hits[hl].clear();
+                }
                 pimpl->sg_pend.clear();
                 pimpl->sg_stage_done.reset();
                 pimpl->sg_commit_pos = 0;
