@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-constexpr int gdn_cols_per_warp = 4;
+constexpr int gdn_cols_per_warp = 2;
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
 struct gdn_replay_args {
