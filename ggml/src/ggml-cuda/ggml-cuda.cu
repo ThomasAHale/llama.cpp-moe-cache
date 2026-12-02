@@ -3143,6 +3143,9 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+    if (cgraph->n_nodes == 0 || cgraph->nodes == nullptr) {
+        return nullptr;
+    }
     // Mix small-batch dimensions (ne[1], ne[2], n_nodes) so variable-length speculative verify
     // (e.g. ngram-cache n_tokens=1..8) keeps separate captured CUDA graphs instead of thrashing warmup_complete.
     const ggml_tensor * n0 = cgraph->nodes[0];
