@@ -2351,6 +2351,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     // Fused Q8_0 router MUL_MAT ([ne00, 512] x [ne00, 1]) + optional CPY + topk_moe + optional slot_map GET_ROWS (-90 launches/tok)
     if (node->op == GGML_OP_MUL_MAT && !scaled_mm && !cuda_ctx->in_concurrent_event &&
+            ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
             node->src[0] && node->src[1] &&
             node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[1] == 512 &&
             (node->src[0]->ne[0] % QK8_0) == 0 && ggml_is_contiguous(node->src[0]) &&
