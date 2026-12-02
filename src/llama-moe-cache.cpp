@@ -1199,6 +1199,9 @@ struct llama_moe_cache::impl {
                         }
                         continue; // never write mismatched src_sz into dst_sz bank
                     }
+                    if (h.requant_fn && h.requant_fn(nullptr, h.tensor, h.src, h.offset, (int) h.tensor->type, h.size, 0)) {
+                        continue;
+                    }
                     ggml_backend_tensor_set(h.tensor, h.src, h.offset, h.size);
                 }
                 job.done->store(true, std::memory_order_release);
@@ -1683,19 +1686,20 @@ struct llama_moe_cache::impl {
         };
         auto alloc_size = [&](const group & g, int32_t n_slots) {
             const size_t alignment = ggml_backend_buft_get_alignment(devices[g.id].buft);
+            const bool full_res_g = n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2];
+            const int32_t g_extra = (full_res_g ? 0 : n_zero) + 1;
             size_t res = 0;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_type bt = bank_type_for(g, g.ref[ip]);
                 const size_t slice_sz = (bt == g.ref[ip]->type) ? g.ref[ip]->nb[2] : (ggml_row_size(bt, g.ref[ip]->ne[0]) * g.ref[ip]->ne[1]);
-                res += GGML_PAD(slice_sz*(n_slots + n_zero + 1), alignment);
+                res += GGML_PAD(slice_sz*(n_slots + g_extra), alignment);
                 for (int64_t rows : g.scale_rows[ip]) {
                     if (rows > 0) {
-                        res += GGML_PAD(rows*sizeof(float)*(n_slots + n_zero + 1), alignment);
+                        res += GGML_PAD(rows*sizeof(float)*(n_slots + g_extra), alignment);
                     }
                 }
             }
             res += g.n_scalar*GGML_PAD(sizeof(float), alignment);
-            const bool full_res_g = n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2];
             if (!full_res_g && sg_async_refresh && (sg_refresh_n > 0 || sg_refresh_edge_n > 0 || sg_prompt)) {
                 size_t n_sg_g = 0;
                 for (int32_t il : g.layers) { if (is_supergraph_layer(il)) { n_sg_g++; } }
@@ -1981,17 +1985,20 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_context * ctx = devices[g.id].ctx.get();
+            const bool full_res_g = g.n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2];
+            const int32_t g_zero  = full_res_g ? 0 : n_zero;
+            const int32_t g_extra = g_zero + 1;
             for (size_t ip = 0; ip < g.ref.size(); ++ip) {
                 const ggml_tensor * t = g.ref[ip];
                 const ggml_type bt = bank_type_for(g, t);
-                ggml_tensor * bank = ggml_new_tensor_3d(ctx, bt, t->ne[0], t->ne[1], g.n_slots + n_zero + 1);
+                ggml_tensor * bank = ggml_new_tensor_3d(ctx, bt, t->ne[0], t->ne[1], g.n_slots + g_extra);
                 GGML_ASSERT(bt != t->type || bank->nb[2] == t->nb[2]);
                 ggml_format_name(bank, "moe_cache.%zu.%s", ig, t->name);
                 g.banks.push_back(bank);
                 llama_moe_cache_scales scale_banks = {};
                 for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
                     if (g.scale_rows[ip][k] > 0) {
-                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + n_zero + 1);
+                        scale_banks[k] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, g.scale_rows[ip][k], g.n_slots + g_extra);
                         ggml_format_name(scale_banks[k], "moe_cache.%zu.%s.%s", ig, t->name, k == LLAMA_MOE_CACHE_SCALE_WEIGHT ? "scale" : "input_scale");
                     }
                 }
@@ -2005,7 +2012,7 @@ struct llama_moe_cache::impl {
                 l.scales.resize(l.experts.size());
                 for (size_t ip = 0; ip < l.experts.size(); ++ip) {
                     ggml_tensor * bank   = g.banks[ip];
-                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + n_zero, bank->nb[1], bank->nb[2], 0);
+                    ggml_tensor * cached = ggml_view_3d(ctx, bank, bank->ne[0], bank->ne[1], g.n_slots + g_zero, bank->nb[1], bank->nb[2], 0);
                     ggml_format_name(cached, "moe_cache.%s", l.experts[ip]->name);
                     llama_moe_cache_scales bound = scales[ip];
                     for (int k = 0; k < LLAMA_MOE_CACHE_SCALE_COUNT; ++k) {
@@ -2024,8 +2031,8 @@ struct llama_moe_cache::impl {
                             ggml_backend_tensor_get(scale, l.scales[ip][k].data(), 0, ggml_nbytes(scale));
                         }
                         const int64_t rows = g.scale_rows[ip][k];
-                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + n_zero, 0) :
-                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + n_zero, scale_bank->nb[1], 0);
+                        bound[k] = rows == 1 ? ggml_view_1d(ctx, scale_bank, g.n_slots + g_zero, 0) :
+                            ggml_view_2d(ctx, scale_bank, rows, g.n_slots + g_zero, scale_bank->nb[1], 0);
                         ggml_format_name(bound[k], "moe_cache.%s", scale->name);
                     }
                     bindings[l.experts[ip]] = { il, (int32_t) ip, cached, bound };
@@ -2064,7 +2071,6 @@ struct llama_moe_cache::impl {
                     buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
                 }
             }
-            const bool full_res_g = g.n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2];
             if (!full_res_g && sg_async_refresh && (sg_refresh_n > 0 || sg_refresh_edge_n > 0 || sg_prompt)) {
                 for (int32_t il : g.layers) {
                     if (is_supergraph_layer(il)) {
@@ -4056,14 +4062,14 @@ void llama_moe_cache::end_decode_step(int64_t n_tokens) {
     if (pimpl->draft_mode || !pimpl->sg_async_refresh || pimpl->sg_refresh_mode != 0 || pimpl->sg_stage_done) {
         return;
     }
-    if (n_tokens > 1) {
-        if (!pimpl->sg_prompt || !pimpl->sg_prompt_active || pimpl->sg_prompt_staged) {
+    if (pimpl->sg_prompt_active) {
+        if (!pimpl->sg_prompt || pimpl->sg_prompt_staged) {
             return;
         }
         pimpl->sg_prompt_chunks++;
         pimpl->sg_d2h_mode = 3;
     } else {
-        if (n_tokens != 1 || pimpl->sg_d2h_mode != 0) {
+        if (n_tokens <= 0 || pimpl->sg_d2h_mode != 0) {
             return;
         }
         const int64_t step = pimpl->sg_decode_step;

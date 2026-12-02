@@ -807,7 +807,7 @@ static __global__ void fused_router_q8_0_topk_512_r1(const block_q8_0 * __restri
     topk_moe_512_r1_body<has_bias>(logits_out, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, slot_map, slots_out, cpy_dst);
 }
 
-// Fused Q4_K router GEMV ([ne00, 512] x [ne00, 1]) + optional EMA CPY + 4-warp topk_moe_512_r1 (32 blocks x 128 threads)
+// Fused Q4_K router GEMV ([ne00, 512] x [ne00, 1]) + optional EMA CPY + 4-warp topk_moe_512_r1 (64 blocks x 128 threads, 2 rows/warp)
 template <bool has_bias>
 static __global__ void fused_router_q4_k_topk_512_r1(const block_q4_K * __restrict__ W,
                                                      const block_q8_1 * __restrict__ X,
@@ -836,40 +836,49 @@ static __global__ void fused_router_q4_k_topk_512_r1(const block_q4_K * __restri
     }
     const int lane = tid & 31;
     const int warp = tid >> 5;
-    const int r0   = blockIdx.x * 16 + warp * 4;
+    const int r0   = blockIdx.x * 8 + warp * 2;
 
     const block_q4_K * w0 = W + (size_t) (r0 + 0) * n_blocks;
     const block_q4_K * w1 = W + (size_t) (r0 + 1) * n_blocks;
-    const block_q4_K * w2 = W + (size_t) (r0 + 2) * n_blocks;
-    const block_q4_K * w3 = W + (size_t) (r0 + 3) * n_blocks;
 
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    float s0 = 0.0f, s1 = 0.0f;
     const int n_iters = n_blocks * (QI4_K / VDR_Q4_K_Q8_1_MMVQ);
     for (int it = lane; it < n_iters; it += 32) {
         const int kbx = it >> 4;
         const int iqs = (it & 15) * 2;
-        const block_q8_1 * xb = X + kbx * (QK_K / QK8_1);
-        s0 += vec_dot_q4_K_q8_1(w0, xb, kbx, iqs);
-        s1 += vec_dot_q4_K_q8_1(w1, xb, kbx, iqs);
-        s2 += vec_dot_q4_K_q8_1(w2, xb, kbx, iqs);
-        s3 += vec_dot_q4_K_q8_1(w3, xb, kbx, iqs);
+        const block_q8_1 * bq8_1 = X + kbx * (QK_K / QK8_1);
+        const int bq8_offset = QR4_K * ((iqs / 2) / (QI8_1 / 2));
+        const int q8_off = (iqs / 2) % 4;
+        int u[2 * QR4_K];
+        float d8[QR4_K];
+        float m8[QR4_K];
+#pragma unroll
+        for (int ii = 0; ii < QR4_K; ++ii) {
+            const block_q8_1 * bq8i = bq8_1 + bq8_offset + ii;
+            d8[ii] = __low2float(bq8i->ds);
+            const int * q8 = (const int *) bq8i->qs + q8_off;
+            const int u0 = q8[0];
+            const int u1 = q8[4];
+            u[2 * ii + 0] = u0;
+            u[2 * ii + 1] = u1;
+            const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+            m8[ii] = d8[ii] * (float) dot2;
+        }
+        s0 += vec_dot_q4_K_q8_1_preloaded(w0, kbx, iqs, u, d8, m8);
+        s1 += vec_dot_q4_K_q8_1_preloaded(w1, kbx, iqs, u, d8, m8);
     }
     s0 = warp_reduce_sum<32>(s0);
     s1 = warp_reduce_sum<32>(s1);
-    s2 = warp_reduce_sum<32>(s2);
-    s3 = warp_reduce_sum<32>(s3);
     if (lane == 0) {
         logits_out[r0 + 0] = s0;
         logits_out[r0 + 1] = s1;
-        logits_out[r0 + 2] = s2;
-        logits_out[r0 + 3] = s3;
     }
     __syncthreads();
     __threadfence();
     __shared__ bool s_is_last;
     if (tid == 0) {
         const uint32_t prev = atomicAdd(done_cnt, 1u);
-        s_is_last = (prev == 31u);
+        s_is_last = (prev == 63u);
         if (s_is_last) { *done_cnt = 0u; }
     }
     __syncthreads();
@@ -1193,11 +1202,11 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
 
     if (w_router->type == GGML_TYPE_Q4_K) {
         if (bias) {
-            fused_router_q4_k_topk_512_r1<true><<<32, 128, 0, stream>>>(
+            fused_router_q4_k_topk_512_r1<true><<<64, 128, 0, stream>>>(
                 (const block_q4_K *) w_router->data, x_q8_1, (float *) logits_out->data, cpy_d, done_cnt, n_blocks,
                 (float *) weights->data, (int32_t *) ids->data, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
         } else {
-            fused_router_q4_k_topk_512_r1<false><<<32, 128, 0, stream>>>(
+            fused_router_q4_k_topk_512_r1<false><<<64, 128, 0, stream>>>(
                 (const block_q4_K *) w_router->data, x_q8_1, (float *) logits_out->data, cpy_d, done_cnt, n_blocks,
                 (float *) weights->data, (int32_t *) ids->data, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
         }

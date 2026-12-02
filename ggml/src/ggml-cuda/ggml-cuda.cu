@@ -4951,8 +4951,10 @@ static bool ggml_backend_cuda_set_tensor_requant_async(
         const void * src_host, size_t dst_offset,
         int src_type_int, size_t src_bytes, int64_t nelem) {
     const ggml_type src_type = (ggml_type) src_type_int;
-    if ((src_type != GGML_TYPE_Q4_K && src_type != GGML_TYPE_Q5_K) ||
-        (dst_tensor->type != GGML_TYPE_Q3_K && dst_tensor->type != GGML_TYPE_Q2_K) || (nelem % QK_K) != 0) {
+    const bool same_type_copy = (src_type == dst_tensor->type && backend == nullptr);
+    if (!same_type_copy &&
+        ((src_type != GGML_TYPE_Q4_K && src_type != GGML_TYPE_Q5_K) ||
+         (dst_tensor->type != GGML_TYPE_Q3_K && dst_tensor->type != GGML_TYPE_Q2_K) || (nelem % QK_K) != 0)) {
         return false;
     }
     uint8_t * dst_ptr = (uint8_t *) dst_tensor->data + dst_offset;
@@ -4997,9 +4999,14 @@ static bool ggml_backend_cuda_set_tensor_requant_async(
         CUDA_CHECK(cudaStreamCreateWithPriority(&sc.stream, cudaStreamNonBlocking, low_prio));
         sc.dev = bctx->device;
     }
+    if (same_type_copy) {
+        CUDA_CHECK(cudaMemcpyAsync(dst_ptr, src_host, src_bytes, cudaMemcpyHostToDevice, sc.stream));
+        CUDA_CHECK(cudaStreamSynchronize(sc.stream));
+        return true;
+    }
     if (sc.cap < src_bytes) {
         if (sc.ptr) { cudaFree(sc.ptr); sc.ptr = nullptr; sc.cap = 0; }
-        const size_t alloc_sz = std::max<size_t>(src_bytes, 4ULL << 20);
+        const size_t alloc_sz = std::max<size_t>(src_bytes, 1ULL << 20);
         CUDA_CHECK(cudaMalloc(&sc.ptr, alloc_sz));
         sc.cap = alloc_sz;
     }
