@@ -1579,6 +1579,11 @@ struct ggml_backend_cuda_context {
             }
         }
         for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+            if (k != avoid0 && k != avoid1 && !slots[k].valid && slots[k].buf != nullptr) {
+                return k;
+            }
+        }
+        for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
             if (k != avoid0 && k != avoid1 && !slots[k].valid) {
                 return k;
             }
@@ -1629,19 +1634,23 @@ struct ggml_backend_cuda_context {
         const bool conservative = !ggml_is_contiguous(dst);
         const uintptr_t d0 = (uintptr_t) dst->data;
         const uintptr_t d1 = d0 + ggml_nbytes(dst);
-        for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
-            auto & e = q8_1_cache[curr_stream_no][k];
-            if (!e.valid || e.populated_in_op) {
-                continue;
-            }
-            if (conservative) {
-                e.valid = false;
-                continue;
-            }
-            const uintptr_t s0 = (uintptr_t) e.src_data;
-            const uintptr_t s1 = s0 + e.src_nbytes;
-            if (d0 < s1 && s0 < d1) {
-                e.valid = false;
+        const int s_begin = in_concurrent_event ? 0 : curr_stream_no;
+        const int s_end   = in_concurrent_event ? GGML_CUDA_MAX_STREAMS : (curr_stream_no + 1);
+        for (int s = s_begin; s < s_end; ++s) {
+            for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
+                auto & e = q8_1_cache[s][k];
+                if (!e.valid || e.populated_in_op) {
+                    continue;
+                }
+                if (conservative) {
+                    e.valid = false;
+                    continue;
+                }
+                const uintptr_t s0 = (uintptr_t) e.src_data;
+                const uintptr_t s1 = s0 + e.src_nbytes;
+                if (d0 < s1 && s0 < d1) {
+                    e.valid = false;
+                }
             }
         }
     }

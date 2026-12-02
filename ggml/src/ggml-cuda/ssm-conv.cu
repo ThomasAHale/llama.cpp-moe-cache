@@ -351,7 +351,7 @@ void ggml_cuda_op_ssm_conv_state_replay_d4(
     const int     n_t   = (int) xin->ne[1];
     const int64_t S     = xin->ne[2];
     const int     n_dst = (int) hist_dst->ne[1];
-    constexpr int threads = 256;
+    constexpr int threads = 128;
     const dim3 blocks((C + threads - 1) / threads, S, 1);
 
     auto launch = [&](auto silu_tag, auto nt_tag) {
