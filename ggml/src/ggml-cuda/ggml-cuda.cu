@@ -3138,7 +3138,15 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
 }
 
 static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
-    return cgraph->nodes[0];
+    // Mix small-batch dimensions (ne[1], ne[2], n_nodes) so variable-length speculative verify
+    // (e.g. ngram-cache n_tokens=1..8) keeps separate captured CUDA graphs instead of thrashing warmup_complete.
+    const ggml_tensor * n0 = cgraph->nodes[0];
+    if (n0 != nullptr && n0->ne[1] <= 16 && n0->ne[2] <= 16) {
+        uint64_t h = (uint64_t)(uintptr_t) n0;
+        h ^= ((uint64_t) n0->ne[1] << 48) ^ ((uint64_t) n0->ne[2] << 40) ^ ((uint64_t) cgraph->n_nodes * 0x9e3779b97f4a7c15ULL);
+        return (const void *)(uintptr_t) h;
+    }
+    return n0;
 }
 
 static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
