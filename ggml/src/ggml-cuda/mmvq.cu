@@ -2408,6 +2408,7 @@ void ggml_cuda_mul_mat_vec_q(
     if (WARP_SIZE == QK8_1 && ids != nullptr && ncols_dst == 1 && nchannels_dst >= 8 && ne3 == 1 && ne13 == 1 && ne12 == 1 &&
         fusion != nullptr && fusion->gate != nullptr && fusion->shared_up != nullptr &&
         fusion->shared_gate != nullptr && fusion->shared_dst != nullptr &&
+        (fusion->shared_src1 == nullptr || fusion->shared_src1 == src1) &&
         (fusion->shared_up->type == src0->type || fusion_local.shared_q4_k) &&
         !fusion->x_bias && !fusion->gate_bias && !fusion->x_scale && !fusion->gate_scale &&
         !fusion->moe_weights && fusion->multi_n <= 1 &&
