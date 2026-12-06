@@ -3366,6 +3366,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return fused_node_count - 1;
     }
 
+    // mul_mat + scale (when MMVQ handles the matvec, ncols_dst <= 4, and scale bias == 0)
+    if (ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE })) {
+        ggml_tensor * mm_node    = cgraph->nodes[i];
+        ggml_tensor * scale_node = cgraph->nodes[i + 1];
+        if (scale_node->src[0] == mm_node &&
+            ggml_get_op_params_f32(scale_node, 1) == 0.0f &&
+            mm_node->ne[1] <= 4 &&
+            ggml_cuda_should_fuse_mul_mat_vec_q(mm_node)) {
+            ggml_cuda_mm_fusion_args_host fusion_data{};
+            fusion_data.out_scale = ggml_get_op_params_f32(scale_node, 0);
+            ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm_node->src[0], mm_node->src[1], mm_node->src[2], scale_node, &fusion_data);
+            return 1;
+        }
+    }
+
     // Horizontal multi-output sibling MUL_MAT fusion (wqkv+wqkv_gate, wq+wk+wv)
     if (!cuda_ctx->in_concurrent_event) {
         const int multi_n = ggml_cuda_match_multi_mmvq(cgraph, i, /*check_runtime=*/ true);
@@ -3599,7 +3614,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 if (j > i + 1) {
                     std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
                 }
-                if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) || (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K)) {
+                if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
+                    (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K) ||
+                    ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
                 }
@@ -3957,6 +3974,21 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             if (ok && (ggml_cuda_mul_mat_q_fusion_matches(up, gate, glu, cuda_ctx->device) || mmvq_match)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
+                continue;
+            }
+        }
+
+        if (i + 1 < cgraph->n_nodes && ggml_can_fuse(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_SCALE })) {
+            ggml_tensor * mm_node    = cgraph->nodes[i];
+            ggml_tensor * scale_node = cgraph->nodes[i + 1];
+            if (scale_node->src[0] == mm_node &&
+                ggml_get_op_params_f32(scale_node, 1) == 0.0f &&
+                mm_node->ne[1] <= 4 &&
+                ggml_is_quantized(mm_node->src[0]->type) &&
+                (mm_node->src[1]->type == GGML_TYPE_F32 || mm_node->src[1]->type == GGML_TYPE_BF16) &&
+                mm_node->type == GGML_TYPE_F32) {
+                add_alloc_deps(i, i + 1);
+                i += 1;
                 continue;
             }
         }

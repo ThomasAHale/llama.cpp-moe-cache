@@ -145,6 +145,54 @@ static __global__ void dsv4_hc_pre_f32(
     dst[i0*sd0 + it*sd1] = scale * sum;
 }
 
+template <bool gated>
+static __global__ void dsv4_hc_pre_q8_1_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ weights,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q8_dst,
+        int64_t n_embd,
+        int64_t n_embd_padded,
+        int64_t hc,
+        int64_t sx1,
+        int64_t sx2,
+        int64_t sw0,
+        int64_t sw1,
+        int64_t sw2,
+        float   scale) {
+    const int64_t it  = blockIdx.y;
+    const int64_t col = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= n_embd_padded) {
+        return;
+    }
+    const int lane = threadIdx.x & (QK8_1 - 1);
+    float v = 0.0f;
+    if (col < n_embd) {
+        float sum = 0.0f;
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float xv = x[col + ih * sx1 + it * sx2];
+            float wv;
+            if constexpr (gated) {
+                wv = 1.0f / (1.0f + expf(-weights[col * sw0 + ih * sw1 + it * sw2]));
+            } else {
+                wv = weights[ih * sw0 + it * sw1];
+            }
+            sum += xv * wv;
+        }
+        v = scale * sum;
+        dst[col + it * n_embd] = v;
+    }
+    const float amax = warp_reduce_max<QK8_1>(fabsf(v));
+    const float d = amax / 127.0f;
+    const int q = (amax > 0.0f) ? (int) lrintf(v / d) : 0;
+    const float qsum = warp_reduce_sum<QK8_1>((float) q) * d;
+    block_q8_1 * bq = q8_dst + (size_t) it * (size_t) (n_embd_padded / QK8_1) + (size_t) (col / QK8_1);
+    bq->qs[lane] = (int8_t) q;
+    if (lane == 0) {
+        bq->ds = make_half2(__float2half(d), __float2half(qsum));
+    }
+}
+
 // gated: post = gate_scale_out*sigmoid(gate_scale_in*post), the fused SCALE -> SIGMOID -> SCALE chain of qwen4exp
 template <bool has_comb, bool gated>
 static __global__ void dsv4_hc_post_f32(
@@ -263,6 +311,44 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
+
+    if (WARP_SIZE == QK8_1 && n_tokens <= 8 &&
+        nbx0 == sizeof(float) && nbd0 == sizeof(float) && nbd1 == (size_t) n_embd * sizeof(float) &&
+        ggml_is_contiguous(dst) && n_embd >= QK8_1 && (n_embd % QK8_1 == 0)) {
+        const int64_t n_embd_padded = GGML_PAD(n_embd, MATRIX_ROW_PADDING);
+        const size_t q8_nbytes = (size_t) n_tokens * (size_t) (n_embd_padded / QK8_1) * sizeof(block_q8_1);
+        const int q8_slot = ctx.pick_q8_1_cache_slot(dst->data);
+        block_q8_1 * q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, ctx.stream(), q8_slot);
+        if (q8_1_d != nullptr) {
+            constexpr int bs = 256;
+            const dim3 grid((unsigned int) ((n_embd_padded + bs - 1) / bs), (unsigned int) n_tokens, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, ctx.stream());
+            auto kq = gated ? dsv4_hc_pre_q8_1_f32<true> : dsv4_hc_pre_q8_1_f32<false>;
+            ggml_cuda_kernel_launch(kq, lp,
+                    (const float *) x->data, (const float *) weights->data, (float *) dst->data, q8_1_d,
+                    n_embd, n_embd_padded, hc,
+                    nbx1 / sizeof(float), nbx2 / sizeof(float),
+                    nbw0 / sizeof(float), nbw1 / sizeof(float), nbw2 / sizeof(float),
+                    scale);
+            auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+            cache.src_data        = dst->data;
+            cache.src_nbytes      = ggml_nbytes(dst);
+            cache.src_type        = dst->type;
+            cache.ne10            = dst->ne[0];
+            cache.ne11            = dst->ne[1];
+            cache.ne12            = dst->ne[2];
+            cache.ne13            = dst->ne[3];
+            cache.s11             = dst->nb[1] / sizeof(float);
+            cache.s12             = dst->nb[2] / sizeof(float);
+            cache.s13             = dst->nb[3] / sizeof(float);
+            cache.ne10_padded     = n_embd_padded;
+            cache.flat_ne         = (n_embd == n_embd_padded) ? (n_embd * n_tokens) : 0;
+            cache.valid           = true;
+            cache.populated_in_op = true;
+            ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+            return;
+        }
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * n_tokens;

@@ -1685,6 +1685,7 @@ struct ggml_cuda_mm_fusion_args_host {
     // Fused MUL_MAT_ID(down_exps) + MOE_WEIGHTED_REDUCTION
     const ggml_tensor * moe_weights = nullptr;
     const ggml_tensor * moe_expert_scale = nullptr;
+    float out_scale = 1.0f;
 };
 struct ggml_cuda_mm_fusion_args_device {
     const void * x_bias = nullptr;
@@ -1710,6 +1711,7 @@ struct ggml_cuda_mm_fusion_args_device {
     uint32_t     multi_block_off[GGML_CUDA_MM_MULTI_MAX + 1] = {};
     // Fused MUL_MAT_ID(down_exps) + MOE_WEIGHTED_REDUCTION (ncols_dst == 1, has_fusion)
     const float * moe_weights = nullptr;
+    float out_scale = 1.0f;
     const float * moe_expert_scale = nullptr;
     uint32_t      moe_n_experts = 0;
     // Inline Q8_1 cache outputs for FUSED_MUL_MAT_ID_6 (routed + shared)

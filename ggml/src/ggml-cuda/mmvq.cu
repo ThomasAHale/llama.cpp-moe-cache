@@ -771,6 +771,18 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
     return 1;
 }
 
+static __device__ __forceinline__ float vec_dot_q8_0_q8_1_preloaded(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs,
+        const int (&u)[VDR_Q8_0_Q8_1_MMVQ], const half d8) {
+    const block_q8_0 * bq8_0 = (const block_q8_0 *) vbq + kbx;
+    int v[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+    for (int i = 0; i < VDR_Q8_0_Q8_1_MMVQ; ++i) {
+        v[i] = get_int_b2(bq8_0->qs, iqs + i);
+    }
+    return vec_dot_q8_0_q8_1_impl<float, VDR_Q8_0_Q8_1_MMVQ>(v, u, bq8_0->d, d8);
+}
+
 template <ggml_type type, int ncols_dst, bool has_fusion, int small_k = 0, bool halve_iters = false>
 __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
 static __global__ void mul_mat_vec_q(
@@ -1130,6 +1142,32 @@ static __global__ void mul_mat_vec_q(
                     if (active0) { val0 = vec_dot_q5_K_q8_1_preloaded(vx, kbx_offset + row_w0*stride_row_x + kbx, kqs, u, d8, m8); }
                     if (active1) { val1 = vec_dot_q5_K_q8_1_preloaded(vx, kbx_offset + row_w1*stride_row_x + kbx, kqs, u, d8, m8); }
                 }
+            } else if constexpr (type == GGML_TYPE_Q6_K) {
+                const block_q8_1 * bq8_1 = &y[kby];
+                const int bq8_offset = 2 * QR6_K * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 2)) / (QI6_K / 4);
+                const int iqs8 = kqs % QI8_1;
+                int u[VDR_Q6_K_Q8_1_MMVQ * QR6_K];
+                float d8[QR6_K];
+#pragma unroll
+                for (int ii = 0; ii < QR6_K; ++ii) {
+#pragma unroll
+                    for (int jj = 0; jj < VDR_Q6_K_Q8_1_MMVQ; ++jj) {
+                        u[VDR_Q6_K_Q8_1_MMVQ * ii + jj] = get_int_b4(bq8_1[bq8_offset + 2 * ii].qs, iqs8 + jj);
+                    }
+                    d8[ii] = __low2float(bq8_1[bq8_offset + 2 * ii].ds);
+                }
+                if (active0) { val0 = vec_dot_q6_K_q8_1_preloaded(vx, kbx_offset + row_w0*stride_row_x + kbx, kqs, u, d8); }
+                if (active1) { val1 = vec_dot_q6_K_q8_1_preloaded(vx, kbx_offset + row_w1*stride_row_x + kbx, kqs, u, d8); }
+            } else if constexpr (type == GGML_TYPE_Q8_0) {
+                const block_q8_1 * bq8_1 = &y[kby];
+                int u[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+                for (int ii = 0; ii < VDR_Q8_0_Q8_1_MMVQ; ++ii) {
+                    u[ii] = get_int_b4(bq8_1->qs, kqs + ii);
+                }
+                const half d8 = __low2half(bq8_1->ds);
+                if (active0) { val0 = vec_dot_q8_0_q8_1_preloaded(vx, kbx_offset + row_w0*stride_row_x + kbx, kqs, u, d8); }
+                if (active1) { val1 = vec_dot_q8_0_q8_1_preloaded(vx, kbx_offset + row_w1*stride_row_x + kbx, kqs, u, d8); }
             } else {
                 if (active0) { val0 = vec_dot_q_cuda(vx, &y[kby], kbx_offset + row_w0*stride_row_x + kbx, kqs); }
                 if (active1) { val1 = vec_dot_q_cuda(vx, &y[kby], kbx_offset + row_w1*stride_row_x + kbx, kqs); }
@@ -1264,6 +1302,46 @@ small_k5_reduce:
                         }
                     }
                 }
+            } else if constexpr (type == GGML_TYPE_Q6_K) {
+                const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby];
+                const int bq8_offset = 2 * QR6_K * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 2)) / (QI6_K / 4);
+                const int iqs8 = kqs % QI8_1;
+                int u[VDR_Q6_K_Q8_1_MMVQ * QR6_K];
+                float d8[QR6_K];
+#pragma unroll
+                for (int ii = 0; ii < QR6_K; ++ii) {
+#pragma unroll
+                    for (int jj = 0; jj < VDR_Q6_K_Q8_1_MMVQ; ++jj) {
+                        u[VDR_Q6_K_Q8_1_MMVQ * ii + jj] = get_int_b4(bq8_1[bq8_offset + 2 * ii].qs, iqs8 + jj);
+                    }
+                    d8[ii] = __low2float(bq8_1[bq8_offset + 2 * ii].ds);
+                }
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q6_K_q8_1_preloaded(vx, kbx_offset + i*stride_row_x + kbx, kqs, u, d8);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q6_K_q8_1_preloaded(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8);
+                        }
+                    }
+                }
+            } else if constexpr (type == GGML_TYPE_Q8_0) {
+                const block_q8_1 * bq8_1 = &y[j*stride_col_y + kby];
+                int u[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+                for (int ii = 0; ii < VDR_Q8_0_Q8_1_MMVQ; ++ii) {
+                    u[ii] = get_int_b4(bq8_1->qs, kqs + ii);
+                }
+                const half d8 = __low2half(bq8_1->ds);
+#pragma unroll
+                for (int i = 0; i < rows_per_cuda_block; ++i) {
+                    tmp[j][i] += vec_dot_q8_0_q8_1_preloaded(vx, kbx_offset + i*stride_row_x + kbx, kqs, u, d8);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[j][i] += vec_dot_q8_0_q8_1_preloaded(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8);
+                        }
+                    }
+                }
             } else {
 #pragma unroll
                 for (int i = 0; i < rows_per_cuda_block; ++i) {
@@ -1364,6 +1442,9 @@ mmvq_epilogue:
                                 break;
                         }
                     }
+                }
+                if constexpr (has_fusion) {
+                    result *= fusion.out_scale;
                 }
                 dst[j*stride_col_dst + i] = result;
             }
@@ -1828,7 +1909,7 @@ static void mul_mat_vec_q_switch_fusion(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
-                            fusion.moe_weights != nullptr;
+                            fusion.moe_weights != nullptr || fusion.out_scale != 1.0f;
     if constexpr (c_ncols_dst <= 4) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -1866,7 +1947,7 @@ static void mul_mat_vec_q_moe_launch(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
-                            fusion.moe_weights != nullptr;
+                            fusion.moe_weights != nullptr || fusion.out_scale != 1.0f;
 
     if (has_fusion) {
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
@@ -2374,6 +2455,7 @@ void ggml_cuda_mul_mat_vec_q(
         }
         fusion_local.glu_op = fusion->glu_op;
         fusion_local.glu_limit = fusion->glu_limit;
+        fusion_local.out_scale = fusion->out_scale;
         if (fusion->multi_n > 1) {
             GGML_ASSERT(!ids && dst->ne[1] >= 1 && dst->ne[1] <= MMVQ_MAX_BATCH_SIZE && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1);
             GGML_ASSERT(!fusion->gate && !fusion->x_bias && !fusion->gate_bias &&
