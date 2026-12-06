@@ -1525,9 +1525,16 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0) { return 2; }
         return atoi(v) != 0 ? 1 : 0;
     }();
+    static const int router_q_lo = [] { const char * v = getenv("LLAMA_ROUTER_QUANT_LAYERS"); return v && *v ? atoi(v) : 0; }();
+    static const int router_q_hi = [] {
+        const char * v = getenv("LLAMA_ROUTER_QUANT_LAYERS");
+        if (!v || !*v) { return INT_MAX; }
+        const char * c = strchr(v, ',');
+        return c ? atoi(c + 1) : INT_MAX;
+    }();
     if (router_q_mode > 0 && tn.tensor == LLM_TENSOR_FFN_GATE_INP && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             t_meta.type == GGML_TYPE_F32) {
-        const ggml_type rqt = (router_q_mode == 2 && tn.bid >= 4 && tn.bid <= 41) ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0;
+        const ggml_type rqt = (router_q_mode == 2 && tn.bid >= router_q_lo && tn.bid <= router_q_hi) ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0;
         if (t_meta.ne[0] % ggml_blck_size(rqt) == 0) {
             t_meta.type  = rqt;
             t_meta.nb[0] = ggml_type_size(rqt);
@@ -1571,12 +1578,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
         return GGML_TYPE_COUNT;
     }();
-    static const int dense_mid_lo = [] { const char * v = getenv("LLAMA_DENSE_QUANT_LAYERS"); return v && *v ? atoi(v) : 4; }();
+    static const int dense_mid_lo = [] { const char * v = getenv("LLAMA_DENSE_QUANT_LAYERS"); return v && *v ? atoi(v) : 0; }();
     static const int dense_mid_hi = [] {
         const char * v = getenv("LLAMA_DENSE_QUANT_LAYERS");
-        if (!v || !*v) { return 42; }
+        if (!v || !*v) { return INT_MAX; }
         const char * c = strchr(v, ',');
-        return c ? atoi(c + 1) : 42;
+        return c ? atoi(c + 1) : INT_MAX;
     }();
     if (dense_mid_quant != GGML_TYPE_COUNT && tn.bid >= dense_mid_lo && tn.bid <= dense_mid_hi &&
             tn.suffix && strcmp(tn.suffix, "weight") == 0 &&

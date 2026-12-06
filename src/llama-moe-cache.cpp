@@ -1473,16 +1473,14 @@ struct llama_moe_cache::impl {
         // looped architectures give their extra passes their own layer entries that point at the same expert tensors:
         // cache each physical layer once (build_lookup maps the passes back to it)
         auto is_skipped_ffn = [&](size_t il) {
-            for (const char * env_name : { "LLAMA_QWEN3NEXT_SKIP_LAYERS", "LLAMA_QWEN3NEXT_SKIP_FFN" }) {
-                if (const char * v = getenv(env_name); v && *v) {
-                    const char * p = v;
-                    while (*p) {
-                        char * end = nullptr;
-                        long idx = strtol(p, &end, 10);
-                        if (end == p) { break; }
-                        if (idx == (long) il) { return true; }
-                        p = (*end == ',') ? end + 1 : end;
-                    }
+            if (const char * v = getenv("LLAMA_MOE_CACHE_SKIP_LAYERS"); v && *v) {
+                const char * p = v;
+                while (*p) {
+                    char * end = nullptr;
+                    long idx = strtol(p, &end, 10);
+                    if (end == p) { break; }
+                    if (idx == (long) il) { return true; }
+                    p = (*end == ',') ? end + 1 : end;
                 }
             }
             return false;

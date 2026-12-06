@@ -1672,12 +1672,12 @@ bool ggml_cuda_ffn_skip_layer_in_range(const char * name, int & out_mode, float 
     out_tau  = 0.0f;
     static const float s_tau = [] { const char * v = getenv("LLAMA_FFN_SKIP_TAU"); return v && *v ? (float) atof(v) : 0.0f; }();
     if (s_tau <= 0.0f || name == nullptr) { return false; }
-    static const int s_lo = [] { const char * v = getenv("LLAMA_FFN_SKIP_LAYERS"); return v && *v ? atoi(v) : 12; }();
+    static const int s_lo = [] { const char * v = getenv("LLAMA_FFN_SKIP_LAYERS"); return v && *v ? atoi(v) : 0; }();
     static const int s_hi = [] {
         const char * v = getenv("LLAMA_FFN_SKIP_LAYERS");
-        if (!v || !*v) { return 35; }
+        if (!v || !*v) { return INT_MAX; }
         const char * c = strchr(v, ',');
-        return c ? atoi(c + 1) : 35;
+        return c ? atoi(c + 1) : INT_MAX;
     }();
     int il = -1;
     if (strncmp(name, "blk.", 4) == 0) {
