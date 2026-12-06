@@ -33,3 +33,14 @@ void ggml_cuda_op_softmax_pool_dim1(ggml_backend_cuda_context & ctx,
         const ggml_tensor * values,
         const ggml_tensor * scores,
         ggml_tensor * dst);
+
+// DeepSeek-V4 FFN Mega-Epilogue: moe_weighted_reduction + ADD(moe_out, shexp) + [gate] DSV4_HC_POST -> RESHAPE -> RMS_NORM [-> MUL] (+ inline Q8_1)
+void ggml_cuda_op_dsv4_ffn_mega_epilogue(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * experts,
+        const ggml_tensor * weights,
+        const ggml_tensor * shexp,
+        ggml_tensor * post_dst,
+        ggml_tensor * rms_norm_node,
+        ggml_tensor * mul_node,
+        const ggml_tensor * gate_scale_in,
+        const ggml_tensor * gate_scale_out);

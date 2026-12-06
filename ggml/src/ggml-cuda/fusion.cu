@@ -2631,6 +2631,38 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     }
                 }
             }
+            // DeepSeek-V4 FFN Mega-Epilogue: moe_weighted_reduction + ADD(moe_out, ffn_shexp) + [gate] DSV4_HC_POST -> RESHAPE -> RMS_NORM [-> MUL] (+ Q8_1)
+            if (j + 2 < cgraph->n_nodes &&
+                match.expert_scale == nullptr &&
+                match.experts && match.experts->type == GGML_TYPE_F32 && ggml_is_contiguous(match.experts) &&
+                match.experts->ne[1] <= 16 && (match.experts->ne[0] % QK8_1 == 0) &&
+                match.weights && match.weights->type == GGML_TYPE_F32 && ggml_is_contiguous(match.weights) &&
+                ggml_node_get_use_count(cgraph, j - 1) == 1 && !(match.dst->flags & GGML_TENSOR_FLAG_OUTPUT) &&
+                cgraph->nodes[j]->op == GGML_OP_ADD &&
+                ggml_node_get_use_count(cgraph, j) == 1 && !(cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                const ggml_tensor * add_node = cgraph->nodes[j];
+                const ggml_tensor * shexp = (add_node->src[0] == match.dst) ? add_node->src[1] :
+                                            (add_node->src[1] == match.dst) ? add_node->src[0] : nullptr;
+                ggml_cuda_dsv4_hc_post_norm_match m;
+                if (shexp && shexp->type == GGML_TYPE_F32 && ggml_is_contiguous(shexp) &&
+                    ggml_are_same_shape(shexp, match.dst) &&
+                    ggml_cuda_match_dsv4_hc_post_rms_norm(cgraph, j + 1, /*check_runtime=*/ true, m) &&
+                    m.flat_norm &&
+                    cgraph->nodes[m.post_idx]->src[0] == add_node &&
+                    cgraph->nodes[m.post_idx]->src[1]->ne[1] == 4) {
+                    const int outs_dsv4[2] = { m.post_idx, m.last_idx };
+                    const int total_nodes = (m.last_idx - i) + 1;
+                    if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, total_nodes, outs_dsv4, 2)) {
+                        ggml_cuda_op_dsv4_ffn_mega_epilogue(
+                            *cuda_ctx, match.experts, match.weights, shexp,
+                            cgraph->nodes[m.post_idx], cgraph->nodes[m.norm_idx],
+                            m.mul_idx >= 0 ? cgraph->nodes[m.mul_idx] : nullptr,
+                            m.gate_in  >= 0 ? cgraph->nodes[m.gate_in]  : nullptr,
+                            m.gate_out >= 0 ? cgraph->nodes[m.gate_out] : nullptr);
+                        return total_nodes - 1;
+                    }
+                }
+            }
             const int output_idx = i + match.node_count - 1;
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, match.node_count, &output_idx, 1)) {
                 ggml_cuda_op_moe_weighted_reduction(
@@ -4074,6 +4106,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, j + 4);
             add_alloc_deps(i, j + 6);
             i = j + 6;
+        } else if (j + 2 < cgraph->n_nodes && cgraph->nodes[j]->op == GGML_OP_ADD) {
+            ggml_cuda_dsv4_hc_post_norm_match m;
+            if (ggml_cuda_match_dsv4_hc_post_rms_norm(cgraph, j + 1, /*check_runtime=*/ false, m) && m.flat_norm) {
+                add_alloc_deps(i, m.post_idx);
+                add_alloc_deps(i, m.last_idx);
+                i = m.last_idx;
+            }
         }
     }
     // Batch-size-independent reorder: pull SSM_CONV [+ SILU] right after CONCAT+VIEW+VIEW+CPY
