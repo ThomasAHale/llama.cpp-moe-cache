@@ -1087,6 +1087,150 @@ static __global__ void dsv4_ffn_mega_epilogue_f32(
     }
 }
 
+template <bool has_comb, bool gated, bool has_mul, bool emit_q8_1>
+static __global__ void dsv4_ffn_mega_epilogue_split_f32(
+        const float * __restrict__ experts,
+        const float * __restrict__ weights,
+        const float * __restrict__ shexp,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ comb,
+        const float * __restrict__ mul_w,
+        float * __restrict__       dst_post,
+        float * __restrict__       dst_norm,
+        block_q8_1 * __restrict__  q8_dst,
+        ggml_backend_cuda_context::dsv4_hc_sync_slot * sync_buf,
+        int64_t n_embd,
+        int32_t n_exp_used,
+        int     n_splits,
+        int64_t se1, int64_t se2,
+        int64_t sw1, int64_t sw2,
+        int64_t sx1,
+        int64_t sr1, int64_t sr2,
+        int64_t sp0, int64_t sp1,
+        int64_t sc0, int64_t sc1, int64_t sc2,
+        int64_t sd1, int64_t sd2,
+        int64_t mul_ne0, int64_t mul_ne1, int64_t smw1,
+        float gate_scale_in, float gate_scale_out,
+        float eps) {
+    constexpr int MAX_ITERS = 4;
+    const int     sk      = blockIdx.x;
+    const int64_t it      = blockIdx.y;
+    const int     tid     = threadIdx.x; // 0..31
+    const int64_t n_q8    = n_embd / QK8_1;
+    const int64_t start4  = ((sk * n_q8) / n_splits) * 8;
+    const int64_t end4    = (((sk + 1) * n_q8) / n_splits) * 8;
+    const int64_t n_embd4 = n_embd >> 2;
+    const int64_t hc_dim  = DSV4_HC * n_embd;
+
+    float w_reg[16];
+    for (int e = 0; e < n_exp_used; ++e) {
+        w_reg[e] = weights[e * sw1 + it * sw2];
+    }
+    float p_reg[DSV4_HC];
+#pragma unroll
+    for (int idst = 0; idst < DSV4_HC; ++idst) {
+        float p = post[idst * sp0 + it * sp1];
+        if constexpr (gated) {
+            p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+        }
+        p_reg[idst] = p;
+    }
+    float c_reg[DSV4_HC][DSV4_HC];
+    if constexpr (has_comb) {
+#pragma unroll
+        for (int idst = 0; idst < DSV4_HC; ++idst) {
+#pragma unroll
+            for (int isrc = 0; isrc < DSV4_HC; ++isrc) {
+                c_reg[idst][isrc] = comb[idst * sc0 + isrc * sc1 + it * sc2];
+            }
+        }
+    }
+
+    const float4 * sx4  = (const float4 *) (shexp + it * sx1);
+    const float4 * r4_0 = (const float4 *) (residual + 0 * sr1 + it * sr2);
+    const float4 * r4_1 = (const float4 *) (residual + 1 * sr1 + it * sr2);
+    const float4 * r4_2 = (const float4 *) (residual + 2 * sr1 + it * sr2);
+    const float4 * r4_3 = (const float4 *) (residual + 3 * sr1 + it * sr2);
+    float4 * dp4_0 = (float4 *) (dst_post + 0 * sd1 + it * sd2);
+    float4 * dp4_1 = (float4 *) (dst_post + 1 * sd1 + it * sd2);
+    float4 * dp4_2 = (float4 *) (dst_post + 2 * sd1 + it * sd2);
+    float4 * dp4_3 = (float4 *) (dst_post + 3 * sd1 + it * sd2);
+
+    float4 vals[MAX_ITERS][DSV4_HC];
+    float sq = 0.0f;
+    int iter = 0;
+    for (int64_t i04 = start4 + tid; i04 < end4; i04 += 32, ++iter) {
+        float4 xv = sx4[i04];
+        for (int e = 0; e < n_exp_used; ++e) {
+            const float we = w_reg[e];
+            const float4 ev = ((const float4 *) (experts + e * se1 + it * se2))[i04];
+            xv.x += ev.x * we;
+            xv.y += ev.y * we;
+            xv.z += ev.z * we;
+            xv.w += ev.w * we;
+        }
+        const float4 r0 = r4_0[i04];
+        const float4 r1 = r4_1[i04];
+        const float4 r2 = r4_2[i04];
+        const float4 r3 = r4_3[i04];
+        float4 o[DSV4_HC];
+#pragma unroll
+        for (int idst = 0; idst < DSV4_HC; ++idst) {
+            const float p = p_reg[idst];
+            if constexpr (has_comb) {
+                const float c0 = c_reg[idst][0], c1 = c_reg[idst][1], c2 = c_reg[idst][2], c3 = c_reg[idst][3];
+                o[idst].x = xv.x * p + r0.x * c0 + r1.x * c1 + r2.x * c2 + r3.x * c3;
+                o[idst].y = xv.y * p + r0.y * c0 + r1.y * c1 + r2.y * c2 + r3.y * c3;
+                o[idst].z = xv.z * p + r0.z * c0 + r1.z * c1 + r2.z * c2 + r3.z * c3;
+                o[idst].w = xv.w * p + r0.w * c0 + r1.w * c1 + r2.w * c2 + r3.w * c3;
+            } else {
+                const float4 rs = (idst == 0) ? r0 : (idst == 1) ? r1 : (idst == 2) ? r2 : r3;
+                o[idst].x = xv.x * p + rs.x;
+                o[idst].y = xv.y * p + rs.y;
+                o[idst].z = xv.z * p + rs.z;
+                o[idst].w = xv.w * p + rs.w;
+            }
+            sq += o[idst].x * o[idst].x + o[idst].y * o[idst].y + o[idst].z * o[idst].z + o[idst].w * o[idst].w;
+            if (iter < MAX_ITERS) {
+                vals[iter][idst] = o[idst];
+            }
+        }
+        dp4_0[i04] = o[0];
+        dp4_1[i04] = o[1];
+        dp4_2[i04] = o[2];
+        dp4_3[i04] = o[3];
+    }
+
+    const float total_sq = dsv4_hc_barrier_sum(sq, n_splits, tid, sync_buf + it);
+    const float inv_rms  = rsqrtf(total_sq / (float) hc_dim + eps);
+
+    float4 * dn4_base = (float4 *) (dst_norm + it * hc_dim);
+    block_q8_1 * q8_base = emit_q8_1 ? (q8_dst + (size_t) it * (size_t) (DSV4_HC * n_q8)) : nullptr;
+
+    iter = 0;
+    for (int64_t i04 = start4 + tid; i04 < end4; i04 += 32, ++iter) {
+#pragma unroll
+        for (int idst = 0; idst < DSV4_HC; ++idst) {
+            float4 v = (iter < MAX_ITERS) ? vals[iter][idst]
+                : ((idst == 0) ? dp4_0[i04] : (idst == 1) ? dp4_1[i04] : (idst == 2) ? dp4_2[i04] : dp4_3[i04]);
+            v.x *= inv_rms; v.y *= inv_rms; v.z *= inv_rms; v.w *= inv_rms;
+            if constexpr (has_mul) {
+                const int64_t idx0 = idst * n_embd + (i04 << 2);
+                const int64_t row_off = (it % mul_ne1) * smw1;
+                v.x *= mul_w[((idx0 + 0) % mul_ne0) + row_off];
+                v.y *= mul_w[((idx0 + 1) % mul_ne0) + row_off];
+                v.z *= mul_w[((idx0 + 2) % mul_ne0) + row_off];
+                v.w *= mul_w[((idx0 + 3) % mul_ne0) + row_off];
+            }
+            dn4_base[idst * n_embd4 + i04] = v;
+            if constexpr (emit_q8_1) {
+                dsv4_store_q8_1_f4(q8_base + idst * n_q8, i04, v);
+            }
+        }
+    }
+}
+
 void ggml_cuda_op_dsv4_ffn_mega_epilogue(ggml_backend_cuda_context & ctx,
         const ggml_tensor * experts,
         const ggml_tensor * weights,
@@ -1134,30 +1278,63 @@ void ggml_cuda_op_dsv4_ffn_mega_epilogue(ggml_backend_cuda_context & ctx,
     const int64_t mul_ne1 = mul_w ? mul_w->ne[1] : 1;
     const int64_t smw1    = mul_w ? (mul_w->nb[1] / sizeof(float)) : 0;
 
-    const dim3 grid((unsigned int) n_tokens, 1, 1);
-    const dim3 block(1024, 1, 1);
-    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+    const bool use_split = n_tokens <= 8 && WARP_SIZE == QK8_1 && (n_embd % QK8_1) == 0 &&
+        experts->nb[0] == sizeof(float) && shexp->nb[0] == sizeof(float) &&
+        residual->nb[0] == sizeof(float) && post_dst->nb[0] == sizeof(float) &&
+        (experts->nb[1] % 16) == 0 && (experts->nb[2] % 16) == 0 &&
+        (shexp->nb[1] % 16) == 0 &&
+        (residual->nb[1] % 16) == 0 && (residual->nb[2] % 16) == 0 &&
+        (post_dst->nb[1] % 16) == 0 && (post_dst->nb[2] % 16) == 0;
+    ggml_backend_cuda_context::dsv4_hc_sync_slot * sync_buf = use_split ? ctx.ensure_dsv4_hc_sync(ctx.stream()) : nullptr;
+    const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+    const int n_splits = (sync_buf != nullptr)
+        ? std::min({ 32, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) }) : 0;
 
     auto dispatch = [&](auto has_comb_t, auto gated_t, auto has_mul_t, auto emit_q8_t) {
         constexpr bool HC = decltype(has_comb_t)::value;
         constexpr bool GT = decltype(gated_t)::value;
         constexpr bool HM = decltype(has_mul_t)::value;
         constexpr bool EQ = decltype(emit_q8_t)::value;
-        ggml_cuda_kernel_launch(dsv4_ffn_mega_epilogue_f32<HC, GT, HM, EQ>, lp,
-                (const float *) experts->data, (const float *) weights->data, (const float *) shexp->data,
-                (const float *) residual->data, (const float *) post->data,
-                comb ? (const float *) comb->data : nullptr,
-                mul_w ? (const float *) mul_w->data : nullptr,
-                (float *) post_dst->data, (float *) norm_dst->data, q8_1_d,
-                n_embd, n_exp_used,
-                experts->nb[1] / sizeof(float), experts->nb[2] / sizeof(float),
-                weights->nb[1] / sizeof(float), weights->nb[2] / sizeof(float),
-                residual->nb[0] / sizeof(float), residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
-                post->nb[0] / sizeof(float), post->nb[1] / sizeof(float),
-                comb ? (comb->nb[0] / sizeof(float)) : 0, comb ? (comb->nb[1] / sizeof(float)) : 0, comb ? (comb->nb[2] / sizeof(float)) : 0,
-                post_dst->nb[0] / sizeof(float), post_dst->nb[1] / sizeof(float), post_dst->nb[2] / sizeof(float),
-                mul_ne0, mul_ne1, smw1,
-                gate_in, gate_out, eps);
+        if (n_splits > 0) {
+            const dim3 grid((unsigned int) n_splits, (unsigned int) n_tokens, 1);
+            const dim3 block(32, 1, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+            ggml_cuda_kernel_launch(dsv4_ffn_mega_epilogue_split_f32<HC, GT, HM, EQ>, lp,
+                    (const float *) experts->data, (const float *) weights->data, (const float *) shexp->data,
+                    (const float *) residual->data, (const float *) post->data,
+                    comb ? (const float *) comb->data : nullptr,
+                    mul_w ? (const float *) mul_w->data : nullptr,
+                    (float *) post_dst->data, (float *) norm_dst->data, q8_1_d,
+                    sync_buf, n_embd, n_exp_used, n_splits,
+                    experts->nb[1] / sizeof(float), experts->nb[2] / sizeof(float),
+                    weights->nb[1] / sizeof(float), weights->nb[2] / sizeof(float),
+                    shexp->nb[1] / sizeof(float),
+                    residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
+                    post->nb[0] / sizeof(float), post->nb[1] / sizeof(float),
+                    comb ? (comb->nb[0] / sizeof(float)) : 0, comb ? (comb->nb[1] / sizeof(float)) : 0, comb ? (comb->nb[2] / sizeof(float)) : 0,
+                    post_dst->nb[1] / sizeof(float), post_dst->nb[2] / sizeof(float),
+                    mul_ne0, mul_ne1, smw1,
+                    gate_in, gate_out, eps);
+        } else {
+            const dim3 grid((unsigned int) n_tokens, 1, 1);
+            const dim3 block(1024, 1, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+            ggml_cuda_kernel_launch(dsv4_ffn_mega_epilogue_f32<HC, GT, HM, EQ>, lp,
+                    (const float *) experts->data, (const float *) weights->data, (const float *) shexp->data,
+                    (const float *) residual->data, (const float *) post->data,
+                    comb ? (const float *) comb->data : nullptr,
+                    mul_w ? (const float *) mul_w->data : nullptr,
+                    (float *) post_dst->data, (float *) norm_dst->data, q8_1_d,
+                    n_embd, n_exp_used,
+                    experts->nb[1] / sizeof(float), experts->nb[2] / sizeof(float),
+                    weights->nb[1] / sizeof(float), weights->nb[2] / sizeof(float),
+                    residual->nb[0] / sizeof(float), residual->nb[1] / sizeof(float), residual->nb[2] / sizeof(float),
+                    post->nb[0] / sizeof(float), post->nb[1] / sizeof(float),
+                    comb ? (comb->nb[0] / sizeof(float)) : 0, comb ? (comb->nb[1] / sizeof(float)) : 0, comb ? (comb->nb[2] / sizeof(float)) : 0,
+                    post_dst->nb[0] / sizeof(float), post_dst->nb[1] / sizeof(float), post_dst->nb[2] / sizeof(float),
+                    mul_ne0, mul_ne1, smw1,
+                    gate_in, gate_out, eps);
+        }
     };
 
     const int mask = (comb != nullptr ? 8 : 0) | (gated ? 4 : 0) | (mul_w != nullptr ? 2 : 0) | (emit_q8 ? 1 : 0);

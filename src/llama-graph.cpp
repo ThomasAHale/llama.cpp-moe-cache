@@ -2560,7 +2560,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }
             } else if ((int64_t) n_outputs < n_tokens || n_tokens > moe_cache->supergraph_max_tok()) {
                 ggml_tensor * p = gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID
-                    ? ggml_sigmoid(ctx0, logits) : ggml_soft_max(ctx0, logits);
+                    ? ggml_sigmoid(ctx0, logits)
+                    : (gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS
+                        ? ggml_sqrt(ctx0, ggml_softplus(ctx0, logits))
+                        : ggml_soft_max(ctx0, logits));
+                if (exp_probs_b) {
+                    p = ggml_add(ctx0, p, exp_probs_b);
+                }
                 ggml_tensor * s = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, p)));
                 ggml_build_forward_expand(gf, ggml_add_inplace(ctx0, dst, ggml_reshape_2d(ctx0, s, n_expert, 1)));
             } else if (moe_cache->sg_decode_refresh_enabled()) {
@@ -2690,10 +2696,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
-        if (arch == LLM_ARCH_DEEPSEEK41) {
+        const bool sg_masked = (moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() &&
+                                moe_cache->is_supergraph(il) && !moe_cache->is_full_resident(il));
+        if (arch == LLM_ARCH_DEEPSEEK41 && !sg_masked) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, 1e-20f);
-        } else if (hparams.expert_weights_norm_eps > 0.0f) {
+        } else if (hparams.expert_weights_norm_eps > 0.0f && !sg_masked) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else if (selected_experts_in == nullptr && n_tokens > 8 && moe_cache != nullptr &&
                    n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(il) &&

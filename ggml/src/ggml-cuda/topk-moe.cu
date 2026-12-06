@@ -796,8 +796,8 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     if (__isnanf(v1)) { v1 = 0.0f; }
 
     if (cpy_dst != nullptr) {
-        const float o0 = cpy_dst[e0]; cpy_dst[e0] = (isfinite(o0) ? 0.90f * o0 : 0.0f) + v0;
-        const float o1 = cpy_dst[e1]; cpy_dst[e1] = (isfinite(o1) ? 0.90f * o1 : 0.0f) + v1;
+        const float o0 = cpy_dst[e0]; cpy_dst[e0] = (isfinite(o0) ? 0.90f * o0 : 0.0f) + 0.10f * v0;
+        const float o1 = cpy_dst[e1]; cpy_dst[e1] = (isfinite(o1) ? 0.90f * o1 : 0.0f) + 0.10f * v1;
     }
 
     float s0 = has_bias ? (v0 + bias[e0]) : v0;

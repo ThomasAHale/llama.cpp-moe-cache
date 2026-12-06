@@ -4631,7 +4631,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
             pimpl->sg_prompt_active = true;
             pimpl->sg_prompt_staged = false;
             pimpl->sg_prompt_chunks = 0;
-            if (pimpl->sg_prompt && pimpl->sg_async_refresh) {
+            if (pimpl->sg_async_refresh) {
                 for (auto & g : pimpl->groups) {
                     if (g.sg_logits_bank != nullptr) {
                         if (auto * ev = pimpl->devices[g.id].sg_d2h_event) {
@@ -4752,8 +4752,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
                         top_idx.resize(n_exp);
                         for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
                         const int32_t k = std::min((mode == 4 || is_edge) ? k_top : std::min(k_top, 6), n_exp);
+                        const auto & eb = pimpl->layers[il].exp_probs_b_host;
+                        const bool has_eb = (mode != 3 && !prompt_only_commit && (int32_t) eb.size() == n_exp);
                         std::partial_sort(top_idx.begin(), top_idx.begin() + k, top_idx.end(),
-                            [row](int32_t a, int32_t b) { return row[a] > row[b]; });
+                            [row, &eb, has_eb](int32_t a, int32_t b) {
+                                return (has_eb ? (row[a] + eb[a]) : row[a]) > (has_eb ? (row[b] + eb[b]) : row[b]);
+                            });
                         int32_t added_layer = 0;
                         for (int32_t i = 0; i < k; ++i) {
                             const int32_t e = top_idx[i];
@@ -5007,8 +5011,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
                         top_idx.resize(n_exp);
                         for (int32_t i = 0; i < n_exp; ++i) { top_idx[i] = i; }
                         const int32_t k = std::min((mode == 2 || is_edge) ? k_top : std::min(k_top, 6), n_exp);
+                        const auto & eb = pimpl->layers[il].exp_probs_b_host;
+                        const bool has_eb = ((int32_t) eb.size() == n_exp);
                         std::partial_sort(top_idx.begin(), top_idx.begin() + k, top_idx.end(),
-                            [row](int32_t a, int32_t b) { return row[a] > row[b]; });
+                            [row, &eb, has_eb](int32_t a, int32_t b) {
+                                return (has_eb ? (row[a] + eb[a]) : row[a]) > (has_eb ? (row[b] + eb[b]) : row[b]);
+                            });
                         int32_t added_layer = 0;
                         for (int32_t i = 0; i < k; ++i) {
                             const int32_t e = top_idx[i];

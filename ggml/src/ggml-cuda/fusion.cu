@@ -4529,7 +4529,30 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         if (!ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
             continue;
         }
-        const int j = i + match.node_count;
+        int j = i + match.node_count;
+        int v_end = j;
+        while (v_end < cgraph->n_nodes && v_end < j + 16 && cgraph->nodes[v_end]->op == GGML_OP_VIEW) {
+            ++v_end;
+        }
+        if (v_end > j && v_end + 2 < cgraph->n_nodes && cgraph->nodes[v_end]->op == GGML_OP_ADD &&
+            (cgraph->nodes[v_end]->src[0] == match.dst || cgraph->nodes[v_end]->src[1] == match.dst)) {
+            bool dep = false;
+            for (int v = j; v < v_end && !dep; ++v) {
+                const ggml_tensor * nv = cgraph->nodes[v];
+                for (int k = i; k < j && !dep; ++k) {
+                    const ggml_tensor * nk = cgraph->nodes[k];
+                    if (nv->view_src == nk) { dep = true; break; }
+                    for (int si = 0; si < GGML_MAX_SRC; ++si) {
+                        if (nv->src[si] == nk) { dep = true; break; }
+                    }
+                }
+            }
+            if (!dep) {
+                std::rotate(cgraph->nodes + i, cgraph->nodes + j, cgraph->nodes + v_end);
+                i += (v_end - j);
+                j = v_end;
+            }
+        }
         if (j + 6 < cgraph->n_nodes &&
             cgraph->nodes[j]->op == GGML_OP_MUL_MAT && cgraph->nodes[j]->ne[0] == 1 &&
             cgraph->nodes[j + 1]->op == GGML_OP_UNARY &&
