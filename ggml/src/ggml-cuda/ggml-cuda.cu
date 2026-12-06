@@ -1031,6 +1031,18 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
             CUDA_CHECK(cudaFree(router_done_cnt[j]));
             router_done_cnt[j] = nullptr;
         }
+        if (dsv4_hc_sync[j] != nullptr) {
+            CUDA_CHECK(cudaFree(dsv4_hc_sync[j]));
+            dsv4_hc_sync[j] = nullptr;
+        }
+        if (mmvf_splitk_buf[j] != nullptr) {
+            CUDA_CHECK(cudaFree(mmvf_splitk_buf[j]));
+            mmvf_splitk_buf[j] = nullptr;
+        }
+        if (mmvf_splitk_cnt[j] != nullptr) {
+            CUDA_CHECK(cudaFree(mmvf_splitk_cnt[j]));
+            mmvf_splitk_cnt[j] = nullptr;
+        }
         for (int k = 0; k < Q8_1_CACHE_SLOTS; ++k) {
             if (q8_1_cache[j][k].buf != nullptr) {
                 CUDA_CHECK(cudaFree(q8_1_cache[j][k].buf));

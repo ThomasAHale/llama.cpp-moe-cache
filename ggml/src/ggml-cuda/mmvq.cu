@@ -570,7 +570,6 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q2_K:
                 case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q5_K:
@@ -578,6 +577,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_IQ4_XS:
                     return 8;
+                case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q3_K:
                 case GGML_TYPE_MXFP4:
                     return 4;
@@ -769,6 +769,9 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             }
             if (small_k == 1) {
                 return nwarps;
+            }
+            if (type == GGML_TYPE_Q8_0) {
+                return 2;
             }
             return 1;
         }

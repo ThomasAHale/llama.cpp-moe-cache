@@ -1563,7 +1563,16 @@ struct ggml_backend_cuda_context {
     static constexpr int Q8_1_CACHE_SLOTS = 4;
     q8_1_cache_entry q8_1_cache[GGML_CUDA_MAX_STREAMS][Q8_1_CACHE_SLOTS];
     int              q8_1_cache_mru[GGML_CUDA_MAX_STREAMS] = {};
-    uint32_t *       router_done_cnt[GGML_CUDA_MAX_STREAMS] = {};
+    struct dsv4_hc_sync_slot {
+        float    sq;
+        uint32_t arrive;
+        uint32_t depart;
+        uint32_t pad;
+    };
+    uint32_t *          router_done_cnt[GGML_CUDA_MAX_STREAMS] = {};
+    dsv4_hc_sync_slot * dsv4_hc_sync[GGML_CUDA_MAX_STREAMS]    = {};
+    float *             mmvf_splitk_buf[GGML_CUDA_MAX_STREAMS] = {};
+    uint32_t *          mmvf_splitk_cnt[GGML_CUDA_MAX_STREAMS] = {};
     bool in_concurrent_event = false;
 
     uint32_t * ensure_router_done_cnt(cudaStream_t stream) {
@@ -1576,6 +1585,37 @@ struct ggml_backend_cuda_context {
         CUDA_CHECK(cudaMalloc(&ptr, 8 * sizeof(uint32_t)));
         CUDA_CHECK(cudaMemsetAsync(ptr, 0, 8 * sizeof(uint32_t), stream));
         return ptr;
+    }
+
+    dsv4_hc_sync_slot * ensure_dsv4_hc_sync(cudaStream_t stream) {
+        dsv4_hc_sync_slot * & ptr = dsv4_hc_sync[curr_stream_no];
+        if (ptr != nullptr) { return ptr; }
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+            return nullptr;
+        }
+        CUDA_CHECK(cudaMalloc(&ptr, 8 * sizeof(dsv4_hc_sync_slot)));
+        CUDA_CHECK(cudaMemsetAsync(ptr, 0, 8 * sizeof(dsv4_hc_sync_slot), stream));
+        return ptr;
+    }
+
+    bool ensure_mmvf_splitk(cudaStream_t stream, float * & buf_out, uint32_t * & cnt_out) {
+        float * & bp = mmvf_splitk_buf[curr_stream_no];
+        uint32_t * & cp = mmvf_splitk_cnt[curr_stream_no];
+        if (bp == nullptr || cp == nullptr) {
+            cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
+                return false;
+            }
+            if (bp == nullptr) { CUDA_CHECK(cudaMalloc(&bp, 64 * 16 * sizeof(float))); }
+            if (cp == nullptr) {
+                CUDA_CHECK(cudaMalloc(&cp, 64 * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemsetAsync(cp, 0, 64 * sizeof(uint32_t), stream));
+            }
+        }
+        buf_out = bp;
+        cnt_out = cp;
+        return true;
     }
 
     int pick_q8_1_cache_slot(const void * src_data = nullptr, int avoid0 = -1, int avoid1 = -1) const {
@@ -1680,8 +1720,8 @@ struct ggml_cuda_mm_fusion_args_host {
     ggml_tensor * shared_dst = nullptr;
     // Multi-output sibling MUL_MAT fusion
     int                 multi_n = 0;
-    const ggml_tensor * multi_src0[3] = {};
-    ggml_tensor *       multi_dst[3]  = {};
+    const ggml_tensor * multi_src0[6] = {};
+    ggml_tensor *       multi_dst[6]  = {};
     // Fused MUL_MAT_ID(down_exps) + MOE_WEIGHTED_REDUCTION
     const ggml_tensor * moe_weights = nullptr;
     const ggml_tensor * moe_expert_scale = nullptr;
@@ -1704,7 +1744,7 @@ struct ggml_cuda_mm_fusion_args_device {
     bool shared_q6_k = false;
     bool shared_q8_0 = false;
     // Multi-output sibling MUL_MAT fusion (ncols_dst == 1, !has_fusion)
-    static constexpr int GGML_CUDA_MM_MULTI_MAX = 3;
+    static constexpr int GGML_CUDA_MM_MULTI_MAX = 6;
     int          multi_n = 0;
     const void * multi_vx[GGML_CUDA_MM_MULTI_MAX] = {};
     float *      multi_dst[GGML_CUDA_MM_MULTI_MAX] = {};

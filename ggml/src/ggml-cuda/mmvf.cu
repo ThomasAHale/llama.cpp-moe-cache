@@ -694,6 +694,61 @@ static void mul_mat_vec_f_cuda(
         stride_channel_dst, nsamples_x, nsamples_dst, stride_sample_x, stride_sample_y, stride_sample_dst, ids_stride, stream);
 }
 
+// Single-launch deterministic float4 Split-K GEMV for small-nrows, large-ncols F32 matrices (e.g. [16384, 24])
+static __global__ void mul_mat_vec_f32_splitk(
+        const float * __restrict__ x,
+        const float * __restrict__ y,
+        float * __restrict__       dst,
+        float * __restrict__       partials,
+        uint32_t * __restrict__    counters,
+        const int64_t              ncols4,
+        const int64_t              stride_row4,
+        const int                  split_k) {
+    constexpr int BLOCK = 256;
+    const int row = blockIdx.x;
+    const int sk  = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const int64_t c0 = ((int64_t) sk * ncols4) / split_k;
+    const int64_t c1 = ((int64_t) (sk + 1) * ncols4) / split_k;
+    const float4 * x4 = (const float4 *) x + (size_t) row * stride_row4;
+    const float4 * y4 = (const float4 *) y;
+
+    float sum = 0.0f;
+    for (int64_t c = c0 + tid; c < c1; c += BLOCK) {
+        const float4 xv = x4[c];
+        const float4 yv = y4[c];
+        sum += xv.x * yv.x + xv.y * yv.y + xv.z * yv.z + xv.w * yv.w;
+    }
+
+    sum = warp_reduce_sum<WARP_SIZE>(sum);
+    __shared__ float s_sum[BLOCK / WARP_SIZE];
+    if ((tid & (WARP_SIZE - 1)) == 0) {
+        s_sum[tid / WARP_SIZE] = sum;
+    }
+    __syncthreads();
+    if (tid != 0) {
+        return;
+    }
+    float bsum = 0.0f;
+#pragma unroll
+    for (int w = 0; w < BLOCK / WARP_SIZE; ++w) {
+        bsum += s_sum[w];
+    }
+    atomicExch((uint32_t *) &partials[row * split_k + sk], __float_as_uint(bsum));
+    __threadfence();
+    const uint32_t done = atomicAdd(&counters[row], 1u) + 1u;
+    if (done == (uint32_t) split_k) {
+        atomicExch(&counters[row], 0u);
+        __threadfence();
+        float total = 0.0f;
+        for (int s = 0; s < split_k; ++s) {
+            total += __uint_as_float(atomicAdd((uint32_t *) &partials[row * split_k + s], 0u));
+        }
+        dst[row] = total;
+    }
+}
+
 void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
     const ggml_cuda_mm_fusion_args_host * fusion) {
     // a BF16 src1 only for BF16 and FP8 weights
@@ -788,6 +843,22 @@ void ggml_cuda_mul_mat_vec_f(ggml_backend_cuda_context & ctx, const ggml_tensor 
     switch (src0->type) {
         case GGML_TYPE_F32: {
             const float * src0_d = (const float *) src0->data;
+            const bool has_fus = fusion_local.gate != nullptr || fusion_local.x_bias != nullptr || fusion_local.gate_bias != nullptr;
+            const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+            if (!ids && !has_fus && ncols_dst == 1 && nchannels_dst == 1 && ne3 == 1 &&
+                ne01 > 0 && ne01 <= 64 && ne01 < nsm && ne00 >= 4096 && (ne00 % 4) == 0 && (s01 % 4) == 0) {
+                float * sk_buf = nullptr;
+                uint32_t * sk_cnt = nullptr;
+                if (ctx.ensure_mmvf_splitk(ctx.stream(), sk_buf, sk_cnt)) {
+                    const int split_k = std::min(16, std::max(2, (2 * nsm + (int) ne01 - 1) / (int) ne01));
+                    const dim3 grid((unsigned int) ne01, (unsigned int) split_k, 1);
+                    const dim3 block(256, 1, 1);
+                    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+                    ggml_cuda_kernel_launch(mul_mat_vec_f32_splitk, lp,
+                        src0_d, src1_d, dst_d, sk_buf, sk_cnt, ne00 / 4, s01 / 4, split_k);
+                    break;
+                }
+            }
             mul_mat_vec_f_cuda(src0_d, src1_d, ids_d, fusion_local, dst_d, ne00, ne01, ncols_dst, s01, stride_col_y, stride_col_dst,
                 ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
                 ne03,              ne3,           s03, s13,              s3,                 ids_stride, prec, ctx.stream());

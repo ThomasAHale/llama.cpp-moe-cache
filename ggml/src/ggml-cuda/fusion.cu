@@ -3943,7 +3943,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
         if (d >= cgraph->n_nodes || cgraph->nodes[d]->op != GGML_OP_MUL_MAT_ID) {
             continue;
         }
-        const int j_lim = std::min(cgraph->n_nodes - 2, d + 32);
+        const int j_lim = std::min(cgraph->n_nodes - 2, d + 48);
         for (int j = d + 1; j < j_lim; ++j) {
             if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT_ID) {
                 break;
@@ -3987,7 +3987,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             (i > 0 && cgraph->nodes[i - 1]->op == GGML_OP_MUL_MAT_ID)) {
             continue;
         }
-        const int j_lim = std::min(cgraph->n_nodes, i + 28);
+        const int j_lim = std::min(cgraph->n_nodes, i + 48);
         for (int j = i + 1; j < j_lim; ++j) {
             const ggml_tensor * s = cgraph->nodes[j];
             if (s->op == GGML_OP_MUL_MAT_ID) {
@@ -4003,8 +4003,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
             const ggml_tensor * rw = r->src[0];
             const ggml_tensor * sw = s->src[0];
-            if (sw->ne[0] != rw->ne[0] || sw->ne[1] != rw->ne[1] ||
-                !ggml_is_matrix(sw) || s->src[1]->ne[0] != r->src[1]->ne[0]) {
+            if (sw->ne[1] != rw->ne[1] || !ggml_is_matrix(sw)) {
                 continue;
             }
             bool dep_in_between = false;
@@ -4025,10 +4024,11 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 if (j > i + 1) {
                     std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
                 }
-                if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
-                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
-                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
-                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K || rw->type == GGML_TYPE_MXFP4) && sw->type == GGML_TYPE_Q8_0)) {
+                if (sw->ne[0] == rw->ne[0] && s->src[1]->ne[0] == r->src[1]->ne[0] &&
+                    ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
+                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
+                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
+                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K || rw->type == GGML_TYPE_MXFP4) && sw->type == GGML_TYPE_Q8_0))) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
                 }
@@ -4082,7 +4082,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                    cgraph->nodes[grp_end]->src[0]->type == n0->src[0]->type) {
                 ++grp_end;
             }
-            const int j_lim = std::min(cgraph->n_nodes, i + 24);
+            const int j_lim = std::min(cgraph->n_nodes, i + 48);
             for (int j = grp_end; j < j_lim && grp_end - i < ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX; ++j) {
                 const ggml_tensor * nj = cgraph->nodes[j];
                 if (!is_multi_cand(nj) || nj->src[1] != n0->src[1] || nj->src[0]->type != n0->src[0]->type ||
@@ -4507,6 +4507,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 ggml_cuda_should_fuse_rms_norm_mul_rope(cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i + 2])) {
                 add_alloc_deps(i, i + 3);
                 i += 3;
+                continue;
+            }
+            if (i + 2 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_ROPE &&
+                ggml_cuda_should_fuse_rms_norm_mul_rope(cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
                 continue;
             }
             if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_ROPE &&
