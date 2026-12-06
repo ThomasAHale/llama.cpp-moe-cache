@@ -2563,6 +2563,9 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     ? ggml_sigmoid(ctx0, logits) : ggml_soft_max(ctx0, logits);
                 ggml_tensor * s = ggml_sum_rows(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, p)));
                 ggml_build_forward_expand(gf, ggml_add_inplace(ctx0, dst, ggml_reshape_2d(ctx0, s, n_expert, 1)));
+            } else if (moe_cache->sg_decode_refresh_enabled()) {
+                ggml_tensor * col0 = ggml_view_2d(ctx0, logits, n_expert, 1, logits->nb[1], 0);
+                ggml_build_forward_expand(gf, ggml_cpy(ctx0, col0, dst));
             }
         }
     }
