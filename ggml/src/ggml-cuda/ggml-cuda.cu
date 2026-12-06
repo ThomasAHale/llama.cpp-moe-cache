@@ -459,19 +459,28 @@ static ggml_cuda_device_info ggml_cuda_init() {
         }
 
         // Temporary performance fix:
-        // Setting device scheduling strategy for iGPUs with cc121 to "spinning" to avoid delays in cuda synchronize calls.
-        // TODO: Check for future drivers the default scheduling strategy and
-        // remove this call again when cudaDeviceScheduleSpin is default.
-        static const bool force_spin = [] {
+        // Setting device scheduling strategy for iGPUs with cc121 (and RDNA4 on HIP) to "spinning" to avoid delays in synchronize calls.
+        static const int spin_env = [] {
             const char * v = getenv("GGML_CUDA_SPIN");
-            return v && atoi(v) != 0;
+            return v && *v ? atoi(v) : -1;
         }();
-        if ((prop.major == 12 && prop.minor == 1) || force_spin) {
+        const bool want_spin = (spin_env > 0) || (spin_env < 0 && prop.major == 12 && prop.minor == 1);
+        if (want_spin) {
             CUDA_CHECK(cudaSetDevice(physical_id));
             CUDA_CHECK(cudaSetDeviceFlags(cudaDeviceScheduleSpin));
         }
 
 #endif  // defined(GGML_USE_HIP)
+#if defined(GGML_USE_HIP)
+        static const bool hip_force_spin = [] {
+            const char * v = getenv("GGML_CUDA_SPIN");
+            return v && atoi(v) != 0;
+        }();
+        if (hip_force_spin) {
+            (void) cudaSetDevice(physical_id);
+            (void) cudaSetDeviceFlags(cudaDeviceScheduleSpin);
+        }
+#endif
     }
 
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
