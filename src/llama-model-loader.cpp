@@ -1585,31 +1585,42 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const char * c = strchr(v, ',');
         return c ? atoi(c + 1) : INT_MAX;
     }();
-    if (dense_mid_quant != GGML_TYPE_COUNT && tn.bid >= dense_mid_lo && tn.bid <= dense_mid_hi &&
+    static const ggml_type dense_edge_quant = [] {
+        const char * v = getenv("LLAMA_DENSE_QUANT_EDGE");
+        if (v && (strcmp(v, "q5_k") == 0 || strcmp(v, "Q5_K") == 0)) { return GGML_TYPE_Q5_K; }
+        if (v && (strcmp(v, "q6_k") == 0 || strcmp(v, "Q6_K") == 0)) { return GGML_TYPE_Q6_K; }
+        return GGML_TYPE_COUNT;
+    }();
+    const bool in_dense_mid  = (dense_mid_quant  != GGML_TYPE_COUNT && tn.bid >= dense_mid_lo && tn.bid <= dense_mid_hi);
+    const bool in_dense_edge = (!in_dense_mid && dense_edge_quant != GGML_TYPE_COUNT && tn.bid >= 0 && (tn.bid < dense_mid_lo || tn.bid > dense_mid_hi));
+    const ggml_type dense_target_q = in_dense_mid ? dense_mid_quant : (in_dense_edge ? dense_edge_quant : GGML_TYPE_COUNT);
+    if (dense_target_q != GGML_TYPE_COUNT &&
             tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_ATTN_QKV || tn.tensor == LLM_TENSOR_ATTN_GATE || tn.tensor == LLM_TENSOR_ATTN_Q ||
              tn.tensor == LLM_TENSOR_ATTN_Q_A || tn.tensor == LLM_TENSOR_ATTN_Q_B ||
              tn.tensor == LLM_TENSOR_ATTN_KV || tn.tensor == LLM_TENSOR_ATTN_COMPRESSOR_WKV ||
              tn.tensor == LLM_TENSOR_ATTN_COMPRESSOR_WGATE || tn.tensor == LLM_TENSOR_INDEXER_ATTN_Q_B ||
+             tn.tensor == LLM_TENSOR_INDEXER_COMPRESSOR_WKV || tn.tensor == LLM_TENSOR_INDEXER_COMPRESSOR_WGATE ||
              (!dense_mid_inproj && (tn.tensor == LLM_TENSOR_SSM_BETA_ALPHA || tn.tensor == LLM_TENSOR_ATTN_K || tn.tensor == LLM_TENSOR_ATTN_V ||
               (!dense_mid_noout && (tn.tensor == LLM_TENSOR_SSM_OUT || tn.tensor == LLM_TENSOR_ATTN_OUT ||
                                     tn.tensor == LLM_TENSOR_ATTN_OUT_A || tn.tensor == LLM_TENSOR_ATTN_OUT_B))))) &&
             (t_meta.type == GGML_TYPE_Q4_K || t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0) &&
-            t_meta.type != dense_mid_quant &&
-            (t_meta.ne[0] % ggml_blck_size(dense_mid_quant) == 0)) {
-        t_meta.type  = dense_mid_quant;
-        t_meta.nb[0] = ggml_type_size(dense_mid_quant);
-        t_meta.nb[1] = ggml_row_size(dense_mid_quant, t_meta.ne[0]);
+            t_meta.type != dense_target_q &&
+            (t_meta.ne[0] % ggml_blck_size(dense_target_q) == 0)) {
+        t_meta.type  = dense_target_q;
+        t_meta.nb[0] = ggml_type_size(dense_target_q);
+        t_meta.nb[1] = ggml_row_size(dense_target_q, t_meta.ne[0]);
         t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
 
-    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q4_k|q3_k|q2_k, LLAMA_SHEXP_QUANT_LAYERS=lo,hi, model-agnostic)
+    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q5_k|q4_k|q3_k|q2_k, LLAMA_SHEXP_QUANT_LAYERS=lo,hi, model-agnostic)
     static const ggml_type shexp_quant = [] {
         const char * v = getenv("LLAMA_SHEXP_QUANT");
         if (v && (strcmp(v, "q2_k") == 0 || strcmp(v, "Q2_K") == 0)) { return GGML_TYPE_Q2_K; }
         if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
         if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
+        if (v && (strcmp(v, "q5_k") == 0 || strcmp(v, "Q5_K") == 0)) { return GGML_TYPE_Q5_K; }
         return GGML_TYPE_COUNT;
     }();
     static const int shexp_q_lo = [] { const char * v = getenv("LLAMA_SHEXP_QUANT_LAYERS"); return v && *v ? atoi(v) : 0; }();
