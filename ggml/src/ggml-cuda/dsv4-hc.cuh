@@ -21,3 +21,9 @@ void ggml_cuda_op_affine_sigmoid_scale(ggml_backend_cuda_context & ctx,
         const ggml_tensor * mul_node,
         const ggml_tensor * add_node,
         ggml_tensor * scale_node);
+
+// Fused DSV4_HC_PRE -> RMS_NORM -> MUL (+ inline Q8_1 cache on normalized output)
+void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * pre_node,
+        const ggml_tensor * rms_norm_node,
+        ggml_tensor * mul_node);

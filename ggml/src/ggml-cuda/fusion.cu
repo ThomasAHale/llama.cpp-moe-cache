@@ -358,33 +358,55 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
 
 static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm,
                                                     const ggml_tensor * mul,
-                                                    const ggml_tensor * rope) {
-    if (rms_norm->op != GGML_OP_RMS_NORM || mul->op != GGML_OP_MUL || rope->op != GGML_OP_ROPE) {
+                                                    const ggml_tensor * rope,
+                                                    const ggml_tensor * reshape = nullptr) {
+    if (rms_norm->op != GGML_OP_RMS_NORM || (mul != nullptr && mul->op != GGML_OP_MUL) || rope->op != GGML_OP_ROPE) {
         return false;
     }
 
-    if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
-        mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
-        mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32) {
+    if (rms_norm->src[0]->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32) {
         return false;
     }
 
-    if (rope->src[0] != mul) {
+    const ggml_tensor * pre_rope = rms_norm;
+    if (mul != nullptr) {
+        if (mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32) {
+            return false;
+        }
+        // if rms norm is the B operand, then we don't handle broadcast
+        if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
+            return false;
+        }
+        if (!ggml_are_same_shape(rms_norm, mul)) {
+            return false;
+        }
+        if (!ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
+            return false;
+        }
+        pre_rope = mul;
+    }
+
+    if (reshape != nullptr) {
+        if (reshape->op != GGML_OP_RESHAPE || reshape->src[0] != pre_rope ||
+            reshape->ne[0] != pre_rope->ne[0] || !ggml_is_contiguous(rms_norm->src[0])) {
+            return false;
+        }
+        // When reshaped, mul weight (if any) must only depend on ne[0] (1D norm weight)
+        if (mul != nullptr) {
+            const ggml_tensor * w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+            if (w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1) {
+                return false;
+            }
+        }
+        pre_rope = reshape;
+    }
+
+    if (rope->src[0] != pre_rope) {
         return false;
     }
 
-    //if rms norm is the B operand, then we don't handle broadcast
-    if (rms_norm == mul->src[1] && !ggml_are_same_shape(mul->src[0], rms_norm)) {
-        return false;
-    }
-
-    if (!ggml_are_same_shape(rms_norm, mul)) {
-        return false;
-    }
-
-    //rms_norm kernel assumes contiguous rows
-    if (!ggml_is_contiguous_rows(rms_norm->src[0]) ||
-        !ggml_is_contiguous_rows(mul->src[0]) || !ggml_is_contiguous_rows(mul->src[1])) {
+    // rms_norm kernel assumes contiguous rows
+    if (!ggml_is_contiguous_rows(rms_norm->src[0])) {
         return false;
     }
 
@@ -408,9 +430,8 @@ static bool ggml_cuda_should_fuse_rms_norm_mul_rope(const ggml_tensor * rms_norm
         return false;
     }
 
-    // ggml_rope_set_offset is not yet supported in the fused kernel
     const int n_offs = ((const int32_t *) rope->op_params)[15];
-    if (n_offs != 0) {
+    if (n_offs < 0 || n_offs % 2 != 0 || n_offs + n_dims > rope->src[0]->ne[0]) {
         return false;
     }
 
@@ -1094,6 +1115,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
+            (((const int32_t *) rope->op_params)[15] == 0 || set_rows->type != GGML_TYPE_Q8_0) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows, /*allow_q8_0=*/ true)) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
@@ -1107,6 +1129,24 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope)) {
             int out_nodes[] = { node_idx + 2 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    std::initializer_list<enum ggml_op> rms_norm_rope_ops = { GGML_OP_RMS_NORM, GGML_OP_ROPE };
+    if (is_equal(rms_norm_rope_ops, ops) && ggml_can_fuse(cgraph, node_idx, ops)) {
+        if (ggml_cuda_should_fuse_rms_norm_mul_rope(cgraph->nodes[node_idx], nullptr, cgraph->nodes[node_idx + 1])) {
+            int out_nodes[] = { node_idx + 1 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    std::initializer_list<enum ggml_op> rms_norm_mul_reshape_rope_ops = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ROPE };
+    if (is_equal(rms_norm_mul_reshape_rope_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
+        if (ggml_cuda_should_fuse_rms_norm_mul_rope(cgraph->nodes[node_idx], cgraph->nodes[node_idx + 1], cgraph->nodes[node_idx + 3], cgraph->nodes[node_idx + 2])) {
+            int out_nodes[] = { node_idx + 3 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
         return false;
@@ -2403,7 +2443,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     if (node->op == GGML_OP_MUL_MAT_ID && !cuda_ctx->in_concurrent_event &&
             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
-            (cgraph->nodes[i + 2]->src[1]->src[0]->type == cgraph->nodes[i + 5]->src[1]->src[0]->type || cgraph->nodes[i + 2]->ne[2] == 1) &&
+            (cgraph->nodes[i + 2]->src[1]->src[0]->type == cgraph->nodes[i + 5]->src[1]->src[0]->type ||
+             cgraph->nodes[i + 2]->ne[2] == 1 ||
+             (cgraph->nodes[i + 2]->ne[2] <= 8 && cgraph->nodes[i + 2]->ne[1] >= 6 &&
+              cgraph->nodes[i + 2]->ne[0] % MATRIX_ROW_PADDING == 0)) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
         const int outputs[] = { i + 2, i + 5 };
         if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 6, outputs, 2)) {
@@ -3582,9 +3625,42 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 4;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_ROPE }, {})) {
+        ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 3], nullptr);
+        return 3;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
         ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], nullptr);
         return 2;
+    }
+
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_ROPE }, {})) {
+        ggml_cuda_op_rms_norm_mul_rope_fused(*cuda_ctx, node, nullptr, cgraph->nodes[i + 1], nullptr);
+        return 1;
+    }
+
+    // Fused DSV4_HC_PRE -> RMS_NORM -> MUL (+ inline Q8_1 on normalized output)
+    if (node->op == GGML_OP_DSV4_HC_PRE && i + 2 < cgraph->n_nodes &&
+        cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM &&
+        cgraph->nodes[i + 2]->op == GGML_OP_MUL) {
+        const ggml_op ops[3] = { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+        const int out_idx = i + 2;
+        const ggml_tensor * rn  = cgraph->nodes[i + 1];
+        ggml_tensor * mul = cgraph->nodes[i + 2];
+        const ggml_tensor * nw  = (mul->src[0] == rn) ? mul->src[1] : (mul->src[1] == rn ? mul->src[0] : nullptr);
+        if (rn->src[0] == node && nw != nullptr &&
+            node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+            node->type == GGML_TYPE_F32 && rn->type == GGML_TYPE_F32 &&
+            mul->type == GGML_TYPE_F32 && nw->type == GGML_TYPE_F32 &&
+            node->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(mul) &&
+            nw->ne[0] == node->ne[0] && nw->ne[1] == 1 && nw->ne[2] == 1 && nw->ne[3] == 1 &&
+            ggml_is_contiguous(nw) &&
+            ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out_idx, 1) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 3, &out_idx, 1)) {
+            ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(*cuda_ctx, node, rn, mul);
+            return 2;
+        }
     }
 
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
@@ -4182,6 +4258,36 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, i + 3);
             i += 3;
             continue;
+        }
+
+        // Keep inputs of DSV4_HC_PRE -> RMS_NORM -> MUL alive until MUL.
+        if (cgraph->nodes[i]->op == GGML_OP_DSV4_HC_PRE && i + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + 1]->op == GGML_OP_RMS_NORM && cgraph->nodes[i + 2]->op == GGML_OP_MUL &&
+            cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i]) {
+            const ggml_op ops[3] = { GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+            const int out_idx = i + 2;
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops, &out_idx, 1)) {
+                add_alloc_deps(i, i + 2);
+                i += 2;
+                continue;
+            }
+        }
+
+        // Keep inputs of RMS_NORM -> [MUL -> RESHAPE ->] ROPE alive until ROPE.
+        if (cgraph->nodes[i]->op == GGML_OP_RMS_NORM) {
+            if (i + 3 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + 2]->op == GGML_OP_RESHAPE && cgraph->nodes[i + 3]->op == GGML_OP_ROPE &&
+                ggml_cuda_should_fuse_rms_norm_mul_rope(cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 3], cgraph->nodes[i + 2])) {
+                add_alloc_deps(i, i + 3);
+                i += 3;
+                continue;
+            }
+            if (i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_ROPE &&
+                ggml_cuda_should_fuse_rms_norm_mul_rope(cgraph->nodes[i], nullptr, cgraph->nodes[i + 1])) {
+                add_alloc_deps(i, i + 1);
+                i += 1;
+                continue;
+            }
         }
 
         // Keep the inputs of the fused gate/up/GLU (MMVQ or MMQ) kernel alive until the GLU so that they cannot alias its output (under op offload the weights are buffer copies).

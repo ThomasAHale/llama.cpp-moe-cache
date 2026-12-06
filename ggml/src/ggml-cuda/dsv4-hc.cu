@@ -797,3 +797,149 @@ void ggml_cuda_op_affine_sigmoid_scale(ggml_backend_cuda_context & ctx,
             scale_node->nb[0] / sizeof(float), scale_node->nb[1] / sizeof(float), scale_node->nb[2] / sizeof(float), scale_node->nb[3] / sizeof(float),
             scale_val, bias_val);
 }
+
+template <bool gated, bool emit_q8_1>
+static __global__ void dsv4_hc_pre_rms_norm_mul_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ weights,
+        const float * __restrict__ norm_w,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q8_dst,
+        int64_t n_embd,
+        int64_t hc,
+        int64_t sx1, int64_t sx2,
+        int64_t sw0, int64_t sw1, int64_t sw2,
+        float scale,
+        float eps) {
+    constexpr int BLOCK = 512;
+    constexpr int MAX_REG = 16; // 16 * 512 = 8192 (covers n_embd = 4096 in 8 regs!)
+    const int64_t it  = blockIdx.x;
+    const int     tid = threadIdx.x;
+
+    float vals[MAX_REG];
+    float sq = 0.0f;
+    int k = 0;
+    for (int64_t i0 = tid; i0 < n_embd; i0 += BLOCK, ++k) {
+        float sum = 0.0f;
+        for (int64_t ih = 0; ih < hc; ++ih) {
+            const float xv = x[i0 + ih * sx1 + it * sx2];
+            float wv;
+            if constexpr (gated) {
+                wv = 1.0f / (1.0f + expf(-weights[i0 * sw0 + ih * sw1 + it * sw2]));
+            } else {
+                wv = weights[ih * sw0 + it * sw1];
+            }
+            sum += xv * wv;
+        }
+        const float v = scale * sum;
+        if (k < MAX_REG) {
+            vals[k] = v;
+        }
+        sq += v * v;
+    }
+
+    sq = warp_reduce_sum<WARP_SIZE>(sq);
+    __shared__ float s_sq[BLOCK / WARP_SIZE];
+    if ((tid & (WARP_SIZE - 1)) == 0) {
+        s_sq[tid / WARP_SIZE] = sq;
+    }
+    __syncthreads();
+    float total_sq = 0.0f;
+#pragma unroll
+    for (int w = 0; w < BLOCK / WARP_SIZE; ++w) {
+        total_sq += s_sq[w];
+    }
+    const float inv_rms = rsqrtf(total_sq / (float) n_embd + eps);
+
+    k = 0;
+    for (int64_t i0 = tid; i0 < n_embd; i0 += BLOCK, ++k) {
+        float v;
+        if (k < MAX_REG) {
+            v = vals[k];
+        } else {
+            float sum = 0.0f;
+            for (int64_t ih = 0; ih < hc; ++ih) {
+                const float xv = x[i0 + ih * sx1 + it * sx2];
+                float wv = gated ? (1.0f / (1.0f + expf(-weights[i0 * sw0 + ih * sw1 + it * sw2])))
+                                 : weights[ih * sw0 + it * sw1];
+                sum += xv * wv;
+            }
+            v = scale * sum;
+        }
+        const float nv = v * inv_rms * norm_w[i0];
+        dst[i0 + it * n_embd] = nv;
+        if constexpr (emit_q8_1) {
+            const int lane = tid & (QK8_1 - 1);
+            const float amax = warp_reduce_max<QK8_1>(fabsf(nv));
+            const float d = amax / 127.0f;
+            const int q = (amax > 0.0f) ? (int) lrintf(nv / d) : 0;
+            const float qsum = warp_reduce_sum<QK8_1>((float) q) * d;
+            block_q8_1 * bq = q8_dst + (size_t) it * (size_t) (n_embd / QK8_1) + (size_t) (i0 / QK8_1);
+            bq->qs[lane] = (int8_t) q;
+            if (lane == 0) {
+                bq->ds = make_half2(__float2half(d), __float2half(qsum));
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * pre_node,
+        const ggml_tensor * rms_norm_node,
+        ggml_tensor * mul_node) {
+    const ggml_tensor * x       = pre_node->src[0];
+    const ggml_tensor * weights = pre_node->src[1];
+    const ggml_tensor * norm_w  = (mul_node->src[0] == rms_norm_node) ? mul_node->src[1] : mul_node->src[0];
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t hc       = x->ne[1];
+    const int64_t n_tokens = x->ne[2];
+
+    const float scale = ggml_get_op_params_f32(pre_node, 0);
+    const bool  gated = ggml_get_op_params_i32(pre_node, 1) != 0;
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm_node->op_params, sizeof(float));
+
+    const bool can_q8 = (WARP_SIZE == QK8_1) && n_tokens <= 8 &&
+        ggml_is_contiguous(mul_node) && (n_embd % MATRIX_ROW_PADDING == 0);
+    block_q8_1 * q8_1_d = nullptr;
+    int q8_slot = -1;
+    if (can_q8) {
+        const size_t q8_nbytes = (size_t) n_tokens * (size_t) (n_embd / QK8_1) * sizeof(block_q8_1);
+        q8_slot = ctx.pick_q8_1_cache_slot(mul_node->data);
+        q8_1_d  = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, ctx.stream(), q8_slot);
+    }
+    const bool emit_q8 = (q8_1_d != nullptr);
+
+    const dim3 grid((unsigned int) n_tokens, 1, 1);
+    const dim3 block(512, 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+    auto kernel = gated ? (emit_q8 ? dsv4_hc_pre_rms_norm_mul_f32<true,  true> : dsv4_hc_pre_rms_norm_mul_f32<true,  false>)
+                        : (emit_q8 ? dsv4_hc_pre_rms_norm_mul_f32<false, true> : dsv4_hc_pre_rms_norm_mul_f32<false, false>);
+    ggml_cuda_kernel_launch(kernel, lp,
+            (const float *) x->data, (const float *) weights->data, (const float *) norm_w->data,
+            (float *) mul_node->data, q8_1_d,
+            n_embd, hc,
+            x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+            weights->nb[0] / sizeof(float), weights->nb[1] / sizeof(float), weights->nb[2] / sizeof(float),
+            scale, eps);
+
+    if (emit_q8) {
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+        cache.src_data        = mul_node->data;
+        cache.src_nbytes      = ggml_nbytes(mul_node);
+        cache.src_type        = mul_node->type;
+        cache.ne10            = mul_node->ne[0];
+        cache.ne11            = mul_node->ne[1];
+        cache.ne12            = mul_node->ne[2];
+        cache.ne13            = mul_node->ne[3];
+        cache.s11             = mul_node->nb[1] / sizeof(float);
+        cache.s12             = mul_node->nb[2] / sizeof(float);
+        cache.s13             = mul_node->nb[3] / sizeof(float);
+        cache.ne10_padded     = n_embd;
+        cache.flat_ne         = n_embd * n_tokens;
+        cache.valid           = true;
+        cache.populated_in_op = true;
+        ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+    }
+}
