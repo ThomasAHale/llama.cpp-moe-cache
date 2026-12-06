@@ -440,6 +440,15 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 }
 
+template <typename T>
+static __device__ __forceinline__ T ggml_ldcg(const T * p) {
+#ifdef GGML_USE_HIP
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#else
+    return __ldcg(p);
+#endif
+}
+
 template <bool has_bias>
 static __device__ __forceinline__ void topk_moe_512_r1_body(const float *                logits,
                                                             float *                      weights,
@@ -469,10 +478,10 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
     const int e2 = tid + 256;
     const int e3 = tid + 384;
 
-    float v0 = __ldcg(&logits[e0]); if (__isnanf(v0)) { v0 = -INFINITY; }
-    float v1 = __ldcg(&logits[e1]); if (__isnanf(v1)) { v1 = -INFINITY; }
-    float v2 = __ldcg(&logits[e2]); if (__isnanf(v2)) { v2 = -INFINITY; }
-    float v3 = __ldcg(&logits[e3]); if (__isnanf(v3)) { v3 = -INFINITY; }
+    float v0 = ggml_ldcg(&logits[e0]); if (__isnanf(v0)) { v0 = -INFINITY; }
+    float v1 = ggml_ldcg(&logits[e1]); if (__isnanf(v1)) { v1 = -INFINITY; }
+    float v2 = ggml_ldcg(&logits[e2]); if (__isnanf(v2)) { v2 = -INFINITY; }
+    float v3 = ggml_ldcg(&logits[e3]); if (__isnanf(v3)) { v3 = -INFINITY; }
 
     float tmax = fmaxf(fmaxf(v0, v1), fmaxf(v2, v3));
     tmax = warp_reduce_max<32>(tmax);
@@ -534,8 +543,8 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
         if (s3 > mv) { mv = s3; me = e3; }
 #pragma unroll
         for (int mask = 16; mask > 0; mask >>= 1) {
-            const float ov = __shfl_xor_sync(0xffffffff, mv, mask);
-            const int   oe = __shfl_xor_sync(0xffffffff, me, mask);
+            const float ov = ggml_cuda_shfl_xor(mv, mask, 32);
+            const int   oe = ggml_cuda_shfl_xor(me, mask, 32);
             if (ov > mv || (ov == mv && oe < me)) { mv = ov; me = oe; }
         }
         if (lane == 0) { s_val[buf][warp] = mv; s_idx[buf][warp] = me; }
@@ -595,8 +604,8 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
                 if (u3 > mv) { mv = u3; me = e3; }
 #pragma unroll
                 for (int mask = 16; mask > 0; mask >>= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffff, mv, mask);
-                    const int   oe = __shfl_xor_sync(0xffffffff, me, mask);
+                    const float ov = ggml_cuda_shfl_xor(mv, mask, 32);
+                    const int   oe = ggml_cuda_shfl_xor(me, mask, 32);
                     if (ov > mv || (ov == mv && oe < me)) { mv = ov; me = oe; }
                 }
                 if (lane == 0) { s_val[buf][warp] = mv; s_idx[buf][warp] = me; }
@@ -748,7 +757,7 @@ static __global__ void fused_router_q8_0_topk_512_r1(const block_q8_0 * __restri
                                                      int32_t * __restrict__          slots_out,
                                                      const int32_t *                 skip_flag) {
     const int tid  = threadIdx.x;
-    if (skip_flag != nullptr && __ldcg(skip_flag) != 0) {
+    if (skip_flag != nullptr && ggml_ldcg(skip_flag) != 0) {
         if (blockIdx.x == 0 && tid < n_expert_used) {
             ids[tid] = -1;
             if (slots_out != nullptr) { slots_out[tid] = -1; }
@@ -826,7 +835,7 @@ static __global__ void fused_router_q4_k_topk_512_r1(const block_q4_K * __restri
                                                      int32_t * __restrict__          slots_out,
                                                      const int32_t *                 skip_flag) {
     const int tid = threadIdx.x;
-    if (skip_flag != nullptr && __ldcg(skip_flag) != 0) {
+    if (skip_flag != nullptr && ggml_ldcg(skip_flag) != 0) {
         if (blockIdx.x == 0 && tid < n_expert_used) {
             ids[tid] = -1;
             if (slots_out != nullptr) { slots_out[tid] = -1; }
