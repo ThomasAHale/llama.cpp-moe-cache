@@ -73,7 +73,7 @@ public:
     void set_draft_mode(bool value);
     bool is_draft_mode() const;
     // Periodic decode working-set refresh: returns true if Super-Graph topology flipped (caller must rebuild graph)
-    bool begin_decode_step(int64_t n_tokens, int64_t n_outputs);
+    bool begin_decode_step(int64_t n_tokens, int64_t n_outputs, const int32_t * tokens = nullptr);
     // Zero-graph-flip shadow-logit async refresh: GPU destination for unbiased router logits + post-step async D2H
     ggml_tensor * sg_logits_dst(int32_t il) const;
     bool sg_decode_refresh_enabled() const;

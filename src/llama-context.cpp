@@ -1993,7 +1993,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype, active_sched);
 
-    const bool sg_topo_changed = moe_cache != nullptr && moe_cache->begin_decode_step(ubatch.n_tokens, (int64_t) gparams.n_outputs);
+    const bool sg_topo_changed = moe_cache != nullptr && moe_cache->begin_decode_step(ubatch.n_tokens, (int64_t) gparams.n_outputs, ubatch.embd == nullptr ? ubatch.token : nullptr);
     if (sg_topo_changed) {
         sched_small_active.fill(false);
         gf_res_prev_active = nullptr;
