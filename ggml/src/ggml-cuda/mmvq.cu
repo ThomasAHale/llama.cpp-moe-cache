@@ -582,7 +582,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
-        return 1;
+        return ncols_dst <= 4 ? 4 : (ncols_dst <= 8 ? 2 : 1);
     }
     if (table_id == MMVQ_PARAMETERS_RDNA3_0) {
         // RDNA3 (W7900): stricter whitelist than RDNA4.
@@ -603,7 +603,7 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                     return 1;
             }
         }
-        return 1;
+        return ncols_dst <= 4 ? 4 : (ncols_dst <= 8 ? 2 : 1);
     }
     if (table_id == MMVQ_PARAMETERS_RDNA1) {
         switch (ncols_dst) {
@@ -756,19 +756,51 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                 return 1;
         }
     }
-    if (table_id == MMVQ_PARAMETERS_RDNA4 && ncols_dst == 1) {
-        if (small_k == 4 || small_k == 5) {
-            return 2 * nwarps;
+    if (table_id == MMVQ_PARAMETERS_RDNA4) {
+        if (ncols_dst == 1) {
+            if (small_k == 4 || small_k == 5) {
+                return 2 * nwarps;
+            }
+            if (small_k == 2 || small_k == 3) {
+                return 2;
+            }
+            if (small_k == 1) {
+                return nwarps;
+            }
+            return 1;
         }
-        if (small_k == 2 || small_k == 3) {
-            return 2;
-        }
-        if (small_k == 1) {
-            return nwarps;
-        }
-        return 1;
+        return ncols_dst <= 8 ? 2 : 1;
     }
     return 1;
+}
+
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_preloaded_m6(
+        const void * __restrict__ vbq, const int & kbx, const int & iqs,
+        const int (&u)[VDR_Q6_K_Q8_1_MMVQ * QR6_K], const float (&d8)[QR6_K], const int (&m6)[QR6_K]) {
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+    const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
+    const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    int vl[VDR_Q6_K_Q8_1_MMVQ];
+    int vh[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        vl[j] = get_int_b2(bq6_K->ql, iqs + j);
+        vh[j] = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4) + j) >> vh_shift;
+    }
+    const int8_t * scales = bq6_K->scales + scale_offset;
+    float sumf = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        int sumi = m6[i];
+#pragma unroll
+        for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+            const int vil = (vl[j] >> (4 * i)) & 0x0F0F0F0F;
+            const int vih = ((vh[j] >> (4 * i)) << 4) & 0x30303030;
+            sumi = ggml_cuda_dp4a(vil | vih, u[VDR_Q6_K_Q8_1_MMVQ * i + j], sumi);
+        }
+        sumf += d8[i] * (sumi * scales[4 * i]);
+    }
+    return __half2float(bq6_K->d) * sumf;
 }
 
 static __device__ __forceinline__ float vec_dot_q8_0_q8_1_preloaded(
@@ -1655,19 +1687,24 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
             const int iqs8 = kqs % QI8_1;
             int u[VDR_Q6_K_Q8_1_MMVQ * QR6_K];
             float d8[QR6_K];
+            int m6[QR6_K];
 #pragma unroll
             for (int ii = 0; ii < QR6_K; ++ii) {
+                int mi = 0;
 #pragma unroll
                 for (int jj = 0; jj < VDR_Q6_K_Q8_1_MMVQ; ++jj) {
-                    u[VDR_Q6_K_Q8_1_MMVQ * ii + jj] = get_int_b4(bq8_1[bq8_offset + 2 * ii].qs, iqs8 + jj);
+                    const int uv = get_int_b4(bq8_1[bq8_offset + 2 * ii].qs, iqs8 + jj);
+                    u[VDR_Q6_K_Q8_1_MMVQ * ii + jj] = uv;
+                    mi = ggml_cuda_dp4a(0xE0E0E0E0, uv, mi);
                 }
                 d8[ii] = __low2float(bq8_1[bq8_offset + 2 * ii].ds);
+                m6[ii] = mi;
             }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int kbxi = kbx_offset + i * stride_row_x + kbx;
-                tmp_up[i]   += vec_dot_q6_K_q8_1_preloaded(vx,    kbxi, kqs, u, d8);
-                tmp_gate[i] += vec_dot_q6_K_q8_1_preloaded(vgate, kbxi, kqs, u, d8);
+                tmp_up[i]   += vec_dot_q6_K_q8_1_preloaded_m6(vx,    kbxi, kqs, u, d8, m6);
+                tmp_gate[i] += vec_dot_q6_K_q8_1_preloaded_m6(vgate, kbxi, kqs, u, d8, m6);
             }
         } else {
             constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
@@ -1808,12 +1845,70 @@ static __global__ void mul_mat_vec_q_moe(
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
+        if constexpr (type == GGML_TYPE_Q6_K) {
+            const block_q8_1 * bq8_1 = &y[kby];
+            const int bq8_offset = 2 * QR6_K * (kqs / (QI6_K / 2)) + (kqs % (QI6_K / 2)) / (QI6_K / 4);
+            const int iqs8 = kqs % QI8_1;
+            int u[VDR_Q6_K_Q8_1_MMVQ * QR6_K];
+            float d8[QR6_K];
+            int m6[QR6_K];
 #pragma unroll
-        for (int i = 0; i < c_rows_per_block; ++i) {
-            tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
-            if constexpr (has_fusion) {
-                if (use_gate) {
-                    tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+            for (int ii = 0; ii < QR6_K; ++ii) {
+                int mi = 0;
+#pragma unroll
+                for (int jj = 0; jj < VDR_Q6_K_Q8_1_MMVQ; ++jj) {
+                    const int uv = get_int_b4(bq8_1[bq8_offset + 2 * ii].qs, iqs8 + jj);
+                    u[VDR_Q6_K_Q8_1_MMVQ * ii + jj] = uv;
+                    mi = ggml_cuda_dp4a(0xE0E0E0E0, uv, mi);
+                }
+                d8[ii] = __low2float(bq8_1[bq8_offset + 2 * ii].ds);
+                m6[ii] = mi;
+            }
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[i] += vec_dot_q6_K_q8_1_preloaded_m6(vx, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m6);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += vec_dot_q6_K_q8_1_preloaded_m6(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m6);
+                    }
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_Q4_K) {
+            const block_q8_1 * bq8_1 = &y[kby];
+            const int bq8_offset = QR4_K * ((kqs / 2) / (QI8_1 / 2));
+            const int q8_off = (kqs / 2) % 4;
+            int u[2 * QR4_K];
+            float d8[QR4_K];
+            float m8[QR4_K];
+#pragma unroll
+            for (int ii = 0; ii < QR4_K; ++ii) {
+                const block_q8_1 * bq8i = bq8_1 + bq8_offset + ii;
+                d8[ii] = __low2float(bq8i->ds);
+                const int * q8 = (const int *) bq8i->qs + q8_off;
+                const int u0 = q8[0];
+                const int u1 = q8[4];
+                u[2 * ii + 0] = u0;
+                u[2 * ii + 1] = u1;
+                const int dot2 = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+                m8[ii] = d8[ii] * (float) dot2;
+            }
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[i] += vec_dot_q4_K_q8_1_preloaded(vx, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m8);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += vec_dot_q4_K_q8_1_preloaded(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m8);
+                    }
+                }
+            }
+        } else {
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[i] += vec_dot_q_cuda(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += vec_dot_q_cuda(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    }
                 }
             }
         }
@@ -2636,7 +2731,7 @@ void ggml_cuda_mul_mat_vec_q(
     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
 
     // Fast path: FUSED_MUL_MAT_ID_6 (routed + shared up/gate/GLU, ncols_dst == 1) with inline Q8_1 cache output
-    if (WARP_SIZE == QK8_1 && ids != nullptr && ncols_dst == 1 && nchannels_dst >= 8 && ne3 == 1 && ne13 == 1 && ne12 == 1 &&
+    if (WARP_SIZE == QK8_1 && ids != nullptr && ncols_dst == 1 && nchannels_dst >= 6 && ne3 == 1 && ne13 == 1 && ne12 == 1 &&
         fusion != nullptr && fusion->gate != nullptr && fusion->shared_up != nullptr &&
         fusion->shared_gate != nullptr && fusion->shared_dst != nullptr &&
         (fusion->shared_src1 == nullptr || fusion->shared_src1 == src1) &&

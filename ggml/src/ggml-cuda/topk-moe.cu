@@ -839,6 +839,27 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     }
     __shared__ float s_inv_norm;
     if (tid == 0) {
+        if (config.tau_mass_rel > 0.0f || config.tau_conf > 0.0f) {
+            const float topk_total = wt_sum;
+            const int k_floor = config.k_min > 0 ? config.k_min : 1;
+            const bool confident = (config.tau_conf <= 0.0f) || (topk_total > 0.0f && s_out_wt[0] >= config.tau_conf * topk_total);
+            if (confident && topk_total > 0.0f && config.tau_mass_rel > 0.0f) {
+                float kept = 0.0f;
+                int n_keep = 0;
+                for (int k = 0; k < n_expert_used; ++k) {
+                    kept += s_out_wt[k];
+                    n_keep = k + 1;
+                    if (n_keep >= k_floor && kept >= config.tau_mass_rel * topk_total) {
+                        break;
+                    }
+                }
+                for (int k = n_keep; k < n_expert_used; ++k) {
+                    s_out_id[k] = -1;
+                    s_out_wt[k] = 0.0f;
+                }
+                if (config.with_norm) { wt_sum = kept; }
+            }
+        }
         float inv_norm = scale_val;
         if (config.with_norm) {
             const float denom = (config.norm_bias != 0.0f) ? (wt_sum + config.norm_bias) : fmaxf(wt_sum, clamp_val);
@@ -1391,7 +1412,9 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
                              dyn_tau_mass_rel > 0.0f || dyn_tau_skip > 0.0f || dyn_tau_conf > 0.0f);
 
     topk_moe_config config = {};
-    config.with_norm    = with_norm;
+    config.use_sigmoid       = args.sigmoid;
+    config.use_sqrt_softplus = args.sqrt_softplus;
+    config.with_norm         = with_norm;
     config.norm_bias    = norm_bias;
     config.k_min        = enable_dyn ? dyn_k_min : 0;
     config.tau_rel      = enable_dyn ? dyn_tau_rel : 0.0f;
