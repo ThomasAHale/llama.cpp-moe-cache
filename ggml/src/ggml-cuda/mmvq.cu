@@ -571,12 +571,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q4_1:
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
-                case GGML_TYPE_Q2_K:
                 case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_IQ4_XS:
                     return 8;
+                case GGML_TYPE_Q2_K:
                 case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q3_K:
@@ -771,7 +771,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             if (small_k == 1) {
                 return nwarps;
             }
-            if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K) {
+            if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q2_K) {
                 return 2;
             }
             return 1;
@@ -1662,11 +1662,17 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
             for (int kbx = lane / (qi8 / vdr8); kbx < blocks_per_row8; kbx += blocks_per_iter8) {
                 const int kqs = vdr8 * (lane % (qi8 / vdr8));
                 const block_q8_1 * bq8_1 = &y[kbx];
+                int u8[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+                for (int jj = 0; jj < VDR_Q8_0_Q8_1_MMVQ; ++jj) {
+                    u8[jj] = get_int_b4(bq8_1->qs, kqs + jj);
+                }
+                const half d8 = __low2half(bq8_1->ds);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     const int kbxi = kbx_off8 + i * blocks_per_row8 + kbx;
-                    tmp_up[i]   += vec_dot_q8_0_q8_1(vx,    bq8_1, kbxi, kqs);
-                    tmp_gate[i] += vec_dot_q8_0_q8_1(vgate, bq8_1, kbxi, kqs);
+                    tmp_up[i]   += vec_dot_q8_0_q8_1_preloaded(vx,    kbxi, kqs, u8, d8);
+                    tmp_gate[i] += vec_dot_q8_0_q8_1_preloaded(vgate, kbxi, kqs, u8, d8);
                 }
             }
             goto id6_q8_1_epilogue;
@@ -2032,12 +2038,19 @@ static __global__ void mul_mat_vec_q_moe(
             const int kbx_off8 = row0 * blocks_per_row8;
             for (int kbx = threadIdx.x / (qi8 / vdr8); kbx < blocks_per_row8; kbx += blocks_per_iter8) {
                 const int kqs = vdr8 * (threadIdx.x % (qi8 / vdr8));
+                const block_q8_1 * bq8_1 = &y[kbx];
+                int u8[VDR_Q8_0_Q8_1_MMVQ];
+#pragma unroll
+                for (int jj = 0; jj < VDR_Q8_0_Q8_1_MMVQ; ++jj) {
+                    u8[jj] = get_int_b4(bq8_1->qs, kqs + jj);
+                }
+                const half d8 = __low2half(bq8_1->ds);
 #pragma unroll
                 for (int i = 0; i < c_rows_per_block; ++i) {
-                    tmp[i] += vec_dot_q8_0_q8_1(vx, &y[kbx], kbx_off8 + i*blocks_per_row8 + kbx, kqs);
+                    tmp[i] += vec_dot_q8_0_q8_1_preloaded(vx, kbx_off8 + i*blocks_per_row8 + kbx, kqs, u8, d8);
                     if constexpr (has_fusion) {
                         if (use_gate) {
-                            tmp_gate[i] += vec_dot_q8_0_q8_1(vgate, &y[kbx], kbx_off8 + i*blocks_per_row8 + kbx, kqs);
+                            tmp_gate[i] += vec_dot_q8_0_q8_1_preloaded(vgate, kbx_off8 + i*blocks_per_row8 + kbx, kqs, u8, d8);
                         }
                     }
                 }
@@ -2145,6 +2158,56 @@ static __global__ void mul_mat_vec_q_moe(
                 if constexpr (has_fusion) {
                     if (use_gate) {
                         tmp_gate[i] += vec_dot_q4_K_q8_1_preloaded(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m8);
+                    }
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_Q2_K) {
+            const block_q8_1 * bq8_1 = &y[kby];
+            const int bq8_offset = QR2_K * (kqs / QI8_1);
+            const int iqs8 = kqs % QI8_1;
+            int u[VDR_Q2_K_Q8_1_MMVQ * QR2_K];
+            float d8[QR2_K], m8[QR2_K];
+#pragma unroll
+            for (int ii = 0; ii < QR2_K; ++ii) {
+                int sumi_m = 0;
+#pragma unroll
+                for (int jj = 0; jj < VDR_Q2_K_Q8_1_MMVQ; ++jj) {
+                    const int uval = get_int_b4(bq8_1[bq8_offset + ii].qs, iqs8 + jj);
+                    u[VDR_Q2_K_Q8_1_MMVQ * ii + jj] = uval;
+                    sumi_m = ggml_cuda_dp4a(0x01010101, uval, sumi_m);
+                }
+                d8[ii] = __low2float(bq8_1[bq8_offset + ii].ds);
+                m8[ii] = d8[ii] * (float) sumi_m;
+            }
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[i] += vec_dot_q2_K_q8_1_preloaded(vx, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m8);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += vec_dot_q2_K_q8_1_preloaded(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8, m8);
+                    }
+                }
+            }
+        } else if constexpr (type == GGML_TYPE_Q3_K) {
+            const block_q8_1 * bq8_1 = &y[kby];
+            const int bq8_offset = QR3_K * (kqs / (QI3_K / 2));
+            const int iqs8 = kqs % QI8_1;
+            int u[VDR_Q3_K_Q8_1_MMVQ * QR3_K];
+            float d8[QR3_K];
+#pragma unroll
+            for (int ii = 0; ii < QR3_K; ++ii) {
+#pragma unroll
+                for (int jj = 0; jj < VDR_Q3_K_Q8_1_MMVQ; ++jj) {
+                    u[VDR_Q3_K_Q8_1_MMVQ * ii + jj] = get_int_b4(bq8_1[bq8_offset + ii].qs, iqs8 + jj);
+                }
+                d8[ii] = __low2float(bq8_1[bq8_offset + ii].ds);
+            }
+#pragma unroll
+            for (int i = 0; i < c_rows_per_block; ++i) {
+                tmp[i] += vec_dot_q3_K_q8_1_preloaded(vx, kbx_offset + i*stride_row_x + kbx, kqs, u, d8);
+                if constexpr (has_fusion) {
+                    if (use_gate) {
+                        tmp_gate[i] += vec_dot_q3_K_q8_1_preloaded(vgate, kbx_offset + i*stride_row_x + kbx, kqs, u, d8);
                     }
                 }
             }

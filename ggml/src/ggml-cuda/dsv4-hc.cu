@@ -1521,7 +1521,7 @@ static __global__ void dsv4_hc_pre_rms_norm_mul_f32(
     }
 }
 
-template <bool emit_q8_1>
+template <bool emit_q8_1, bool inline_ass = false>
 static __global__ void dsv4_hc_pre_rms_norm_mul_split_f32(
         const float * __restrict__ x,
         const float * __restrict__ weights,
@@ -1534,7 +1534,13 @@ static __global__ void dsv4_hc_pre_rms_norm_mul_split_f32(
         int64_t sx1, int64_t sx2,
         int64_t sw0, int64_t sw1,
         float scale,
-        float eps) {
+        float eps,
+        const float * __restrict__ ass_s = nullptr,
+        const float * __restrict__ ass_b = nullptr,
+        int64_t abne0 = 1, int64_t abne1 = 1,
+        int64_t asb0 = 0, int64_t asb1 = 0,
+        float ass_scale_val = 1.0f,
+        float ass_bias_val  = 0.0f) {
     constexpr int MAX_ITERS = 4;
     const int     sk     = blockIdx.x;
     const int64_t it     = blockIdx.y;
@@ -1543,10 +1549,25 @@ static __global__ void dsv4_hc_pre_rms_norm_mul_split_f32(
     const int64_t start4 = ((sk * n_q8) / n_splits) * 8;
     const int64_t end4   = (((sk + 1) * n_q8) / n_splits) * 8;
 
-    const float w0 = weights[0 * sw0 + it * sw1] * scale;
-    const float w1 = weights[1 * sw0 + it * sw1] * scale;
-    const float w2 = weights[2 * sw0 + it * sw1] * scale;
-    const float w3 = weights[3 * sw0 + it * sw1] * scale;
+    float w0, w1, w2, w3;
+    if constexpr (inline_ass) {
+        const float s0 = ass_s[0];
+        auto eval_w = [&](int64_t ih) {
+            const float xv = weights[ih * sw0 + it * sw1];
+            const float bv = ass_b[(ih % abne0) * asb0 + (it % abne1) * asb1];
+            const float sig = 1.0f / (1.0f + expf(-(xv * s0 + bv)));
+            return (ass_scale_val * sig + ass_bias_val) * scale;
+        };
+        w0 = eval_w(0);
+        w1 = eval_w(1);
+        w2 = eval_w(2);
+        w3 = eval_w(3);
+    } else {
+        w0 = weights[0 * sw0 + it * sw1] * scale;
+        w1 = weights[1 * sw0 + it * sw1] * scale;
+        w2 = weights[2 * sw0 + it * sw1] * scale;
+        w3 = weights[3 * sw0 + it * sw1] * scale;
+    }
 
     const float4 * x4_0 = (const float4 *) (x + 0 * sx1 + it * sx2);
     const float4 * x4_1 = (const float4 *) (x + 1 * sx1 + it * sx2);
@@ -1600,7 +1621,10 @@ static __global__ void dsv4_hc_pre_rms_norm_mul_split_f32(
 void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_tensor * pre_node,
         const ggml_tensor * rms_norm_node,
-        ggml_tensor * mul_node) {
+        ggml_tensor * mul_node,
+        const ggml_tensor * ass_mul_node,
+        const ggml_tensor * ass_add_node,
+        ggml_tensor * ass_scale_node) {
     const ggml_tensor * x       = pre_node->src[0];
     const ggml_tensor * weights = pre_node->src[1];
     const ggml_tensor * norm_w  = (mul_node->src[0] == rms_norm_node) ? mul_node->src[1] : mul_node->src[0];
@@ -1629,20 +1653,54 @@ void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         WARP_SIZE == QK8_1 && (n_embd % QK8_1) == 0 &&
         ggml_is_contiguous(x) && ggml_is_contiguous(norm_w) && ggml_is_contiguous(mul_node);
     ggml_backend_cuda_context::dsv4_hc_sync_slot * sync_buf = use_split ? ctx.ensure_dsv4_hc_sync(ctx.stream()) : nullptr;
+
+    const bool has_ass = (ass_mul_node != nullptr && ass_add_node != nullptr && ass_scale_node != nullptr);
+    const ggml_tensor * ass_x = has_ass ? ass_mul_node->src[0] : nullptr;
+    const ggml_tensor * ass_s = has_ass ? ass_mul_node->src[1] : nullptr;
+    const ggml_tensor * ass_b = has_ass ? ((ass_add_node->src[0] == ass_mul_node) ? ass_add_node->src[1] : ass_add_node->src[0]) : nullptr;
+    const bool can_inline_ass = has_ass && sync_buf != nullptr &&
+        ass_s->ne[0] == 1 && ass_s->ne[1] == 1 && ass_s->ne[2] == 1 && ass_s->ne[3] == 1 &&
+        ass_b->ne[2] == 1 && ass_b->ne[3] == 1 &&
+        ass_x->ne[2] == 1 && ass_x->ne[3] == 1;
+
+    if (has_ass && !can_inline_ass) {
+        ggml_cuda_op_affine_sigmoid_scale(ctx, ass_mul_node, ass_add_node, ass_scale_node);
+    }
+
     if (sync_buf != nullptr) {
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
         const int n_splits = std::min({ 32, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) });
         const dim3 grid((unsigned int) n_splits, (unsigned int) n_tokens, 1);
         const dim3 block(32, 1, 1);
         const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
-        auto kernel = emit_q8 ? dsv4_hc_pre_rms_norm_mul_split_f32<true> : dsv4_hc_pre_rms_norm_mul_split_f32<false>;
-        ggml_cuda_kernel_launch(kernel, lp,
-                (const float *) x->data, (const float *) weights->data, (const float *) norm_w->data,
-                (float *) mul_node->data, q8_1_d, sync_buf,
-                n_embd, n_splits,
-                x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
-                weights->nb[0] / sizeof(float), weights->nb[1] / sizeof(float),
-                scale, eps);
+        if (can_inline_ass) {
+            const float ass_scale_val = ggml_get_op_params_f32(ass_scale_node, 0);
+            const float ass_bias_val  = ggml_get_op_params_f32(ass_scale_node, 1);
+            auto kernel = emit_q8 ? dsv4_hc_pre_rms_norm_mul_split_f32<true, true> : dsv4_hc_pre_rms_norm_mul_split_f32<false, true>;
+            ggml_cuda_kernel_launch(kernel, lp,
+                    (const float *) x->data, (const float *) ass_x->data, (const float *) norm_w->data,
+                    (float *) mul_node->data, q8_1_d, sync_buf,
+                    n_embd, n_splits,
+                    x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                    ass_x->nb[0] / sizeof(float), ass_x->nb[1] / sizeof(float),
+                    scale, eps,
+                    (const float *) ass_s->data, (const float *) ass_b->data,
+                    ass_b->ne[0], ass_b->ne[1],
+                    ass_b->nb[0] / sizeof(float), ass_b->nb[1] / sizeof(float),
+                    ass_scale_val, ass_bias_val);
+        } else {
+            auto kernel = emit_q8 ? dsv4_hc_pre_rms_norm_mul_split_f32<true, false> : dsv4_hc_pre_rms_norm_mul_split_f32<false, false>;
+            ggml_cuda_kernel_launch(kernel, lp,
+                    (const float *) x->data, (const float *) weights->data, (const float *) norm_w->data,
+                    (float *) mul_node->data, q8_1_d, sync_buf,
+                    n_embd, n_splits,
+                    x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                    weights->nb[0] / sizeof(float), weights->nb[1] / sizeof(float),
+                    scale, eps,
+                    (const float *) nullptr, (const float *) nullptr,
+                    (int64_t) 1, (int64_t) 1, (int64_t) 0, (int64_t) 0,
+                    1.0f, 0.0f);
+        }
     } else {
         const dim3 grid((unsigned int) n_tokens, 1, 1);
         const dim3 block(512, 1, 1);

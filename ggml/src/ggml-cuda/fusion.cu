@@ -4147,6 +4147,32 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 }
             }
         }
+        if (i + n_ass + 2 < cgraph->n_nodes &&
+            cgraph->nodes[i + n_ass]->op == GGML_OP_DSV4_HC_PRE &&
+            cgraph->nodes[i + n_ass + 1]->op == GGML_OP_RMS_NORM &&
+            cgraph->nodes[i + n_ass + 2]->op == GGML_OP_MUL) {
+            const ggml_tensor * pre = cgraph->nodes[i + n_ass];
+            const ggml_tensor * rn  = cgraph->nodes[i + n_ass + 1];
+            ggml_tensor * mul       = cgraph->nodes[i + n_ass + 2];
+            const ggml_tensor * nw  = (mul->src[0] == rn) ? mul->src[1] : (mul->src[1] == rn ? mul->src[0] : nullptr);
+            if (pre->src[1] == post_scale && rn->src[0] == pre && nw != nullptr &&
+                ggml_get_op_params_i32(pre, 1) == 0 &&
+                pre->src[0]->type == GGML_TYPE_F32 && pre->type == GGML_TYPE_F32 &&
+                rn->type == GGML_TYPE_F32 && mul->type == GGML_TYPE_F32 && nw->type == GGML_TYPE_F32 &&
+                pre->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(mul) &&
+                nw->ne[0] == pre->ne[0] && nw->ne[1] == 1 && nw->ne[2] == 1 && nw->ne[3] == 1 &&
+                ggml_is_contiguous(nw)) {
+                const ggml_op ops7[7] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+                const ggml_op ops8[8] = { GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+                const int out_idx = i + n_ass + 2;
+                if (ggml_can_fuse_subgraph(cgraph, i, n_ass + 3, n_ass == 5 ? ops8 : ops7, &out_idx, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ass + 3, &out_idx, 1)) {
+                    ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(*cuda_ctx, pre, rn, mul,
+                            cgraph->nodes[i], cgraph->nodes[i + n_ass - 3], post_scale);
+                    return n_ass + 2;
+                }
+            }
+        }
         ggml_cuda_op_affine_sigmoid_scale(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + n_ass - 3], post_scale);
         return n_ass - 1;
     }
@@ -4901,12 +4927,28 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
-        // Keep inputs of MUL -> [VIEW ->] ADD -> SIGMOID -> SCALE [-> DSV4_HC_COMB] alive.
+        // Keep inputs of MUL -> [VIEW ->] ADD -> SIGMOID -> SCALE [-> DSV4_HC_COMB | -> DSV4_HC_PRE -> RMS_NORM -> MUL] alive.
         if (const int n_ass = ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ false)) {
             if (i + n_ass < cgraph->n_nodes && cgraph->nodes[i + n_ass]->op == GGML_OP_DSV4_HC_COMB) {
                 params->add_alloc_dep(params->user_data, cgraph->nodes[i + n_ass - 1], cgraph->nodes[i + n_ass]);
                 add_alloc_deps(i, i + n_ass);
                 i += n_ass;
+            } else if (i + n_ass + 2 < cgraph->n_nodes &&
+                cgraph->nodes[i + n_ass]->op == GGML_OP_DSV4_HC_PRE &&
+                cgraph->nodes[i + n_ass + 1]->op == GGML_OP_RMS_NORM &&
+                cgraph->nodes[i + n_ass + 2]->op == GGML_OP_MUL &&
+                cgraph->nodes[i + n_ass]->src[1] == cgraph->nodes[i + n_ass - 1] &&
+                cgraph->nodes[i + n_ass + 1]->src[0] == cgraph->nodes[i + n_ass]) {
+                const ggml_op ops7[7] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+                const ggml_op ops8[8] = { GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE, GGML_OP_RMS_NORM, GGML_OP_MUL };
+                const int out_idx = i + n_ass + 2;
+                if (ggml_can_fuse_subgraph(cgraph, i, n_ass + 3, n_ass == 5 ? ops8 : ops7, &out_idx, 1)) {
+                    add_alloc_deps(i, i + n_ass + 2);
+                    i += n_ass + 2;
+                } else {
+                    add_alloc_deps(i, i + n_ass - 1);
+                    i += n_ass - 1;
+                }
             } else {
                 add_alloc_deps(i, i + n_ass - 1);
                 i += n_ass - 1;

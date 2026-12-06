@@ -22,11 +22,14 @@ void ggml_cuda_op_affine_sigmoid_scale(ggml_backend_cuda_context & ctx,
         const ggml_tensor * add_node,
         ggml_tensor * scale_node);
 
-// Fused DSV4_HC_PRE -> RMS_NORM -> MUL (+ inline Q8_1 cache on normalized output)
+// Fused [MUL -> [VIEW ->] ADD -> SIGMOID -> SCALE ->] DSV4_HC_PRE -> RMS_NORM -> MUL (+ inline Q8_1 cache on normalized output)
 void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_tensor * pre_node,
         const ggml_tensor * rms_norm_node,
-        ggml_tensor * mul_node);
+        ggml_tensor * mul_node,
+        const ggml_tensor * ass_mul_node = nullptr,
+        const ggml_tensor * ass_add_node = nullptr,
+        ggml_tensor * ass_scale_node = nullptr);
 
 // Fused dim-1 weighted softmax-pool: out[d,0,b] = sum_r softmax_r(scores[d,r,b]) * values[d,r,b]
 void ggml_cuda_op_softmax_pool_dim1(ggml_backend_cuda_context & ctx,
