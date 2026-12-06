@@ -218,12 +218,14 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * input = up->src[1];
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
-    const bool same_or_q3_q4 = (weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1]) ||
-                               (weight->type == GGML_TYPE_Q3_K && shared_weight->type == GGML_TYPE_Q4_K);
+    const bool same_or_mixed = (weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1]) ||
+                               (weight->type == GGML_TYPE_Q3_K && shared_weight->type == GGML_TYPE_Q4_K) ||
+                               ((weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K) &&
+                                shared_weight->type == GGML_TYPE_Q8_0);
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
             !ggml_is_contiguous(shared_up->src[1]) || !ggml_is_matrix(shared_up->src[1]) ||
-            !same_or_q3_q4 || shared_gate->src[0]->type != shared_weight->type || weight->ne[0] != shared_weight->ne[0] ||
+            !same_or_mixed || shared_gate->src[0]->type != shared_weight->type || weight->ne[0] != shared_weight->ne[0] ||
             weight->ne[1] != shared_weight->ne[1] || weight->ne[3] != 1 ||
             !ggml_is_matrix(shared_weight) || !ggml_is_contiguous(shared_weight) ||
             !ggml_is_contiguous(shared_gate->src[0]) || !ggml_is_contiguous(routed) || !ggml_is_contiguous(shared)) {
@@ -1121,8 +1123,9 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
         }
     }
 
-    // scale_out*sigmoid(scale_in*post) as the hc_post weights (qwen4exp hc_combine)
-    std::initializer_list<enum ggml_op> hc_post_gate_ops = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    // scale_out*sigmoid(scale_in*post) or scale_out*sigmoid(post) as the hc_post weights (hc_combine)
+    std::initializer_list<enum ggml_op> hc_post_gate_ops  = { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+    std::initializer_list<enum ggml_op> hc_post_gate3_ops = { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
 
     if (is_equal(hc_post_gate_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3 })) {
         const ggml_tensor * scale_in  = cgraph->nodes[node_idx];
@@ -1136,6 +1139,21 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
             scale_in->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
             ggml_are_same_shape(scale_in->src[0], scale_out)) {
             int out_nodes[] = { node_idx + 3 };
+            return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
+        }
+        return false;
+    }
+
+    if (is_equal(hc_post_gate3_ops, ops) && ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+        const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+        const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+
+        if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 2, 1}}) &&
+            ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+            sigmoid->src[0]->type == GGML_TYPE_F32 && scale_out->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(sigmoid->src[0], scale_out)) {
+            int out_nodes[] = { node_idx + 2 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
         }
         return false;
@@ -2248,7 +2266,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             !node->view_src && !shared->view_src && (shared->flags & GGML_TENSOR_FLAG_COMPUTE) &&
             node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_is_contiguous_2(rw) &&
             sx != node && sx->view_src != node &&
-            ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) || (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K)) &&
+            ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
+             (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K) ||
+             ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) &&
             sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
             ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
             sx->type == rx->type && sx->ne[0] == rx->ne[0] && sx->ne[1] == 1 && sx->ne[2] == 1 && sx->ne[3] == 1 &&
@@ -2637,8 +2657,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 && i + 2 < cgraph->n_nodes) {
         const ggml_op ops4[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
         const ggml_op ops3[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
-        const bool can4 = (i + 3 < cgraph->n_nodes) && ggml_can_fuse(cgraph, i, ops4, 4);
-        const bool can3 = !can4 && ggml_can_fuse(cgraph, i, ops3, 3);
+        const int out4 = i + 3;
+        const int out3 = i + 2;
+        const bool can4 = (i + 3 < cgraph->n_nodes) && ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out4, 1);
+        const bool can3 = !can4 && ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1);
         if (can4 || can3) {
             const ggml_tensor * mm_node  = cgraph->nodes[i];
             const ggml_tensor * sig_node = cgraph->nodes[i + 1];
@@ -2713,8 +2735,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         node->ne[0] == 1 && node->ne[2] == 1 && node->ne[3] == 1 && i + 1 < cgraph->n_nodes) {
         const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
         const ggml_op ops2[2] = { GGML_OP_UNARY, GGML_OP_MUL };
-        const bool can3 = (i + 2 < cgraph->n_nodes) && ggml_can_fuse(cgraph, i, ops3, 3);
-        const bool can2 = !can3 && ggml_can_fuse(cgraph, i, ops2, 2);
+        const int out3 = i + 2;
+        const int out2 = i + 1;
+        const bool can3 = (i + 2 < cgraph->n_nodes) && ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1);
+        const bool can2 = !can3 && ggml_can_fuse_subgraph(cgraph, i, 2, ops2, &out2, 1);
         if (can3 || can2) {
             const ggml_tensor * sig_node = cgraph->nodes[i];
             ggml_tensor *       mul_node = cgraph->nodes[i + 1];
@@ -3417,6 +3441,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
+    if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+        ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 2], node, cgraph->nodes[i + 1]);
+        return 2;
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE }, { GGML_UNARY_OP_TANH })) {
         ggml_cuda_op_softcap(*cuda_ctx, cgraph->nodes[i + 2], node);
         return 2;
@@ -3713,12 +3742,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
             const ggml_op ops4[4] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
             const ggml_op ops3[3] = { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL };
-            if (i + 3 < cgraph->n_nodes && ggml_can_fuse(cgraph, i, ops4, 4)) {
+            const int out4 = i + 3;
+            const int out3 = i + 2;
+            if (i + 3 < cgraph->n_nodes && ggml_can_fuse_subgraph(cgraph, i, 4, ops4, &out4, 1)) {
                 add_alloc_deps(i, i + 3);
                 i += 3;
                 continue;
             }
-            if (ggml_can_fuse(cgraph, i, ops3, 3)) {
+            if (ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
@@ -3729,12 +3760,14 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             cgraph->nodes[i]->ne[0] == 1 && cgraph->nodes[i]->ne[2] == 1 && cgraph->nodes[i]->ne[3] == 1 && i + 1 < cgraph->n_nodes) {
             const ggml_op ops3[3] = { GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
             const ggml_op ops2[2] = { GGML_OP_UNARY, GGML_OP_MUL };
-            if (i + 2 < cgraph->n_nodes && ggml_can_fuse(cgraph, i, ops3, 3)) {
+            const int out3 = i + 2;
+            const int out2 = i + 1;
+            if (i + 2 < cgraph->n_nodes && ggml_can_fuse_subgraph(cgraph, i, 3, ops3, &out3, 1)) {
                 add_alloc_deps(i, i + 2);
                 i += 2;
                 continue;
             }
-            if (ggml_can_fuse(cgraph, i, ops2, 2)) {
+            if (ggml_can_fuse_subgraph(cgraph, i, 2, ops2, &out2, 1)) {
                 add_alloc_deps(i, i + 1);
                 i += 1;
                 continue;

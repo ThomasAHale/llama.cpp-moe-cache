@@ -1386,7 +1386,8 @@ static __global__ void scalar_mm_sigmoid_mul_add_f32(
         sum += ggml_cuda_cast<float>(w[j]) * xin_row[j];
     }
     sum = warp_reduce_sum<WARP_SIZE>(sum);
-    __shared__ float smem[8];
+    constexpr int nwarps = 256 / WARP_SIZE;
+    __shared__ float smem[nwarps];
     if (tid % WARP_SIZE == 0) {
         smem[tid / WARP_SIZE] = sum;
     }
@@ -1394,7 +1395,7 @@ static __global__ void scalar_mm_sigmoid_mul_add_f32(
     if (tid == 0) {
         float total = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < nwarps; ++i) {
             total += smem[i];
         }
         smem[0] = 1.0f / (1.0f + expf(-total));

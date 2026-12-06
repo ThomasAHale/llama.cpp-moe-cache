@@ -1252,6 +1252,27 @@ static __device__ __forceinline__ float vec_dot_q5_K_q8_1_preloaded(
     return vec_dot_q5_K_q8_1_impl_vmmq_preloaded(vl, vh, u, sc, m, bq5_K->dm, d8, m8);
 }
 
+static __device__ __forceinline__ float vec_dot_q6_K_q8_1_preloaded(
+    const void * __restrict__ vbq, const int & kbx, const int & iqs,
+    const int (&u)[VDR_Q6_K_Q8_1_MMVQ*QR6_K], const float (&d8)[QR6_K]) {
+
+    const block_q6_K * bq6_K = (const block_q6_K *) vbq + kbx;
+
+    const int scale_offset = (QI6_K/4) * (iqs / (QI6_K/2)) + (iqs % (QI6_K/2)) / (QI6_K/8);
+    const int vh_shift = 2 * ((iqs % (QI6_K/2)) / (QI6_K/4));
+
+    int vl[VDR_Q6_K_Q8_1_MMVQ];
+    int vh[VDR_Q6_K_Q8_1_MMVQ];
+#pragma unroll
+    for (int j = 0; j < VDR_Q6_K_Q8_1_MMVQ; ++j) {
+        vl[j] = get_int_b2(bq6_K->ql, iqs + j);
+        vh[j] = get_int_b2(bq6_K->qh, (QI6_K/4) * (iqs / (QI6_K/2)) + iqs % (QI6_K/4) + j) >> vh_shift;
+    }
+
+    const int8_t * scales = bq6_K->scales + scale_offset;
+    return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
+}
+
 static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
     const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
 
