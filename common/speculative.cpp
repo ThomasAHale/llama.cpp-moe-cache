@@ -232,6 +232,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     std::vector<common_params_sampling> smpls_cfg;
 
+    bool cross_vocab = false;
+    std::vector<llama_tokens> dft_tokens; // per-seq tokens currently resident in ctx_dft KV cache (cross_vocab mode)
+
     common_speculative_impl_draft_simple(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -288,9 +291,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         SPC_DBG("vocab_cmpt = %d\n", vocab_cmpt);
 
         if (!vocab_cmpt) {
-            SPC_ERR("%s", "the target and draft vocabs are not compatible\n");
-
-            throw std::runtime_error("draft model vocab type must match target model to use speculation");
+            cross_vocab = true;
+            dft_tokens.resize(n_seq);
+            SPC_INF("%s", "target and draft vocabs differ: enabling model-agnostic cross-vocab UTF-8 bridge\n");
         }
 
         if (n_seq != llama_n_seq_max(ctx_dft)) {
@@ -327,9 +330,19 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     void begin(llama_seq_id seq_id, const llama_tokens & /*prompt*/) override {
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+        if (cross_vocab) {
+            dft_tokens[seq_id].clear();
+            if (auto * mem_dft = llama_get_memory(params.ctx_dft)) {
+                llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
+            }
+        }
     }
 
     bool process(const common_batch & batch_in) override {
+        if (cross_vocab) {
+            // cross-vocab mode syncs ctx_dft incrementally via LCP in draft()
+            return true;
+        }
         auto * ctx_dft = params.ctx_dft;
 
         // copy the entries to a batch owned by the draft context, only the last token is output
@@ -383,6 +396,123 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
+
+        if (cross_vocab) {
+            const llama_vocab * vocab_tgt = llama_model_get_vocab(llama_get_model(params.ctx_tgt));
+            const llama_vocab * vocab_dft = llama_model_get_vocab(llama_get_model(ctx_dft));
+            auto * mem_dft = llama_get_memory(ctx_dft);
+            const int32_t dft_n_batch = std::max<int32_t>(1, (int32_t) llama_n_batch(ctx_dft));
+            const int32_t dft_n_ctx   = (int32_t) llama_n_ctx(ctx_dft);
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                auto & dp = dparams[seq_id];
+                if (!dp.drafting || !dp.prompt) {
+                    continue;
+                }
+                dp.result_q = nullptr; // greedy sample-and-match verification in target
+
+                llama_tokens tgt_all = *dp.prompt;
+                tgt_all.push_back(dp.id_last);
+                const std::string s_ctx = common_detokenize(vocab_tgt, tgt_all, /*special=*/ false);
+                if (s_ctx.empty()) {
+                    continue;
+                }
+                llama_tokens want = common_tokenize(vocab_dft, s_ctx, /*add_special=*/ true, /*parse_special=*/ false);
+                if (want.empty() || (int32_t) want.size() + params.n_max + 2 >= dft_n_ctx) {
+                    continue;
+                }
+
+                auto & cur_dft = dft_tokens[seq_id];
+                if (mem_dft) {
+                    const int32_t kv_len = (int32_t) llama_memory_seq_pos_max(mem_dft, seq_id) + 1;
+                    if (kv_len < (int32_t) cur_dft.size()) {
+                        cur_dft.resize(std::max<int32_t>(0, kv_len));
+                    }
+                }
+                size_t lcp = 0;
+                const size_t lim = std::min(cur_dft.size(), want.size());
+                while (lcp < lim && cur_dft[lcp] == want[lcp]) {
+                    ++lcp;
+                }
+                if (lcp == want.size()) {
+                    lcp = want.size() - 1;
+                }
+                if (mem_dft) {
+                    llama_memory_seq_rm(mem_dft, seq_id, (llama_pos) lcp, -1);
+                }
+
+                bool eval_ok = true;
+                for (size_t off = lcp; off < want.size(); off += (size_t) dft_n_batch) {
+                    const size_t end = std::min(want.size(), off + (size_t) dft_n_batch);
+                    batch.clear();
+                    for (size_t k = off; k < end; ++k) {
+                        batch.add(want[k], (llama_pos) k, seq_id, k + 1 == want.size());
+                    }
+                    if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                        eval_ok = false;
+                        break;
+                    }
+                }
+                if (!eval_ok) {
+                    cur_dft.clear();
+                    if (mem_dft) { llama_memory_seq_rm(mem_dft, seq_id, -1, -1); }
+                    continue;
+                }
+                cur_dft = want;
+
+                auto * smpl = smpls[seq_id].get();
+                common_sampler_reset(smpl);
+                const int max_k = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+                llama_tokens dft_ids;
+                dft_ids.reserve(max_k);
+                for (int k = 0; k < max_k; ++k) {
+                    common_sampler_sample(smpl, ctx_dft, -1, true);
+                    const auto * cur_p = common_sampler_get_candidates(smpl, true);
+                    if (!cur_p || cur_p->size == 0 || cur_p->data[0].p < params.p_min) {
+                        break;
+                    }
+                    const llama_token id = cur_p->data[0].id;
+                    if (llama_vocab_is_eog(vocab_dft, id)) {
+                        break;
+                    }
+                    common_sampler_accept(smpl, id, true);
+                    dft_ids.push_back(id);
+                    if (k + 1 < max_k) {
+                        batch.clear();
+                        batch.add(id, (llama_pos) cur_dft.size(), seq_id, true);
+                        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                            break;
+                        }
+                        cur_dft.push_back(id);
+                    }
+                }
+                if (dft_ids.empty()) {
+                    continue;
+                }
+                const std::string s_dft = common_detokenize(vocab_dft, dft_ids, /*special=*/ false);
+                if (s_dft.empty()) {
+                    continue;
+                }
+                const std::string s_tail = common_token_to_piece(vocab_tgt, dp.id_last, /*special=*/ false);
+                llama_tokens tgt_ids;
+                if (!s_tail.empty()) {
+                    llama_tokens stitched = common_tokenize(vocab_tgt, s_tail + s_dft, /*add_special=*/ false, /*parse_special=*/ false);
+                    if (stitched.size() > 1 && stitched[0] == dp.id_last) {
+                        tgt_ids.assign(stitched.begin() + 1, stitched.end());
+                    }
+                }
+                if (tgt_ids.empty()) {
+                    tgt_ids = common_tokenize(vocab_tgt, s_dft, /*add_special=*/ false, /*parse_special=*/ false);
+                }
+                if ((int) tgt_ids.size() > max_k) {
+                    tgt_ids.resize(max_k);
+                }
+                if (tgt_ids.size() >= (size_t) params.n_min) {
+                    *dp.result = std::move(tgt_ids);
+                }
+            }
+            return;
+        }
 
         batch.clear();
 
