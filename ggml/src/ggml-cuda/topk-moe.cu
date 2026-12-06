@@ -881,9 +881,9 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     }
 }
 
-// Fused F32 router GEMV ([K, n_experts] x [K, n_rows]) + optional CPY + 4-warp topk_moe (dim3(64, n_rows) x 128 threads)
-template <bool has_bias, int n_experts>
-static __global__ void fused_router_f32_topk_r1(const float * __restrict__   W,
+// Fused F32/BF16 router GEMV ([K, n_experts] x [K, n_rows]) + optional CPY + 4-warp topk_moe (dim3(64, n_rows) x 128 threads)
+template <bool has_bias, int n_experts, bool is_bf16 = false>
+static __global__ void fused_router_f32_topk_r1(const void * __restrict__    W_ptr,
                                                 const float * __restrict__   X,
                                                 float *                      logits_out,
                                                 float * __restrict__         cpy_dst,
@@ -923,15 +923,27 @@ static __global__ void fused_router_f32_topk_r1(const float * __restrict__   W,
     const int k4   = K >> 2;
     const float4 * x4 = (const float4 *) X;
 
+    auto dot4 = [](const void * row_ptr, int j, const float4 & xv) -> float {
+        if constexpr (is_bf16) {
+            const uint2 wv = ((const uint2 *) row_ptr)[j];
+            return __uint_as_float((wv.x & 0xFFFFu) << 16) * xv.x +
+                   __uint_as_float(wv.x & 0xFFFF0000u)     * xv.y +
+                   __uint_as_float((wv.y & 0xFFFFu) << 16) * xv.z +
+                   __uint_as_float(wv.y & 0xFFFF0000u)     * xv.w;
+        } else {
+            const float4 wv = ((const float4 *) row_ptr)[j];
+            return wv.x * xv.x + wv.y * xv.y + wv.z * xv.z + wv.w * xv.w;
+        }
+    };
+    const size_t row_bytes = (size_t) K * (is_bf16 ? 2u : 4u);
+
     if constexpr (n_experts == 256) {
         // 64 blocks x 4 warps = 256 warps (1 row/warp, fills all 64 CUs on R9700 / 46 SMs on 4070)
         const int r0 = blockIdx.x * 4 + warp;
-        const float4 * w0 = (const float4 *) (W + (size_t) r0 * K);
+        const char * w0 = (const char *) W_ptr + (size_t) r0 * row_bytes;
         float s0 = 0.0f;
         for (int j = lane; j < k4; j += 32) {
-            const float4 xv  = x4[j];
-            const float4 w0v = w0[j];
-            s0 += w0v.x * xv.x + w0v.y * xv.y + w0v.z * xv.z + w0v.w * xv.w;
+            s0 += dot4(w0, j, x4[j]);
         }
         s0 = warp_reduce_sum<32>(s0);
         if (lane == 0) {
@@ -940,15 +952,13 @@ static __global__ void fused_router_f32_topk_r1(const float * __restrict__   W,
     } else {
         // 64 blocks x 4 warps x 2 rows/warp = 512 rows
         const int r0 = blockIdx.x * 8 + warp * 2;
-        const float4 * w0 = (const float4 *) (W + (size_t) (r0 + 0) * K);
-        const float4 * w1 = (const float4 *) (W + (size_t) (r0 + 1) * K);
+        const char * w0 = (const char *) W_ptr + (size_t) (r0 + 0) * row_bytes;
+        const char * w1 = (const char *) W_ptr + (size_t) (r0 + 1) * row_bytes;
         float s0 = 0.0f, s1 = 0.0f;
         for (int j = lane; j < k4; j += 32) {
-            const float4 xv  = x4[j];
-            const float4 w0v = w0[j];
-            const float4 w1v = w1[j];
-            s0 += w0v.x * xv.x + w0v.y * xv.y + w0v.z * xv.z + w0v.w * xv.w;
-            s1 += w1v.x * xv.x + w1v.y * xv.y + w1v.z * xv.z + w1v.w * xv.w;
+            const float4 xv = x4[j];
+            s0 += dot4(w0, j, xv);
+            s1 += dot4(w1, j, xv);
         }
         s0 = warp_reduce_sum<32>(s0);
         s1 = warp_reduce_sum<32>(s1);
@@ -1423,7 +1433,7 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
     GGML_ASSERT(done_cnt != nullptr);
     const int n_experts = (int) w_router->ne[1];
     GGML_ASSERT((n_experts == 256 || n_experts == 512) && logits_out->ne[0] == n_experts &&
-                (w_router->type == GGML_TYPE_F32 || w_router->type == GGML_TYPE_Q8_0 || w_router->type == GGML_TYPE_Q4_K));
+                (w_router->type == GGML_TYPE_F32 || w_router->type == GGML_TYPE_BF16 || w_router->type == GGML_TYPE_Q8_0 || w_router->type == GGML_TYPE_Q4_K));
 
     const int n_rows = (int) x_in->ne[1];
     GGML_ASSERT(n_rows >= 1 && n_rows <= 8);
@@ -1432,7 +1442,7 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
 
     const block_q8_1 * x_q8_1 = nullptr;
     ggml_cuda_pool_alloc<char> x_q8_1_pool(ctx.pool());
-    if (w_router->type != GGML_TYPE_F32) {
+    if (w_router->type != GGML_TYPE_F32 && w_router->type != GGML_TYPE_BF16) {
         const int64_t ne10_pad = GGML_PAD(x_in->ne[0], MATRIX_ROW_PADDING);
         x_q8_1_stride = (int) (ne10_pad / QK8_1);
         const size_t q8_bytes = (size_t) n_rows * (size_t) (ne10_pad / QK8_1) * sizeof(block_q8_1);
@@ -1546,28 +1556,23 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
     }
 
     const dim3 grid(64, n_rows, 1);
-    if (w_router->type == GGML_TYPE_F32) {
+    if (w_router->type == GGML_TYPE_F32 || w_router->type == GGML_TYPE_BF16) {
         const int K = (int) w_router->ne[0];
-        if (n_experts == 256) {
-            if (bias) {
-                fused_router_f32_topk_r1<true, 256><<<grid, 128, 0, stream>>>(
-                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
-                    (float *) weights->data, (int32_t *) ids->data, ids_stride, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
-            } else {
-                fused_router_f32_topk_r1<false, 256><<<grid, 128, 0, stream>>>(
-                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
-                    (float *) weights->data, (int32_t *) ids->data, ids_stride, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
-            }
-        } else {
-            if (bias) {
-                fused_router_f32_topk_r1<true, 512><<<grid, 128, 0, stream>>>(
-                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
-                    (float *) weights->data, (int32_t *) ids->data, ids_stride, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
-            } else {
-                fused_router_f32_topk_r1<false, 512><<<grid, 128, 0, stream>>>(
-                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
-                    (float *) weights->data, (int32_t *) ids->data, ids_stride, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
-            }
+        auto launch_dense = [&](auto has_bias_t, auto n_exp_t, auto is_bf16_t) {
+            fused_router_f32_topk_r1<decltype(has_bias_t)::value, decltype(n_exp_t)::value, decltype(is_bf16_t)::value><<<grid, 128, 0, stream>>>(
+                w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
+                (float *) weights->data, (int32_t *) ids->data, ids_stride, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
+        };
+        const int dmask = (bias ? 4 : 0) | (n_experts == 512 ? 2 : 0) | (w_router->type == GGML_TYPE_BF16 ? 1 : 0);
+        switch (dmask) {
+            case 0: launch_dense(std::false_type{}, std::integral_constant<int, 256>{}, std::false_type{}); break;
+            case 1: launch_dense(std::false_type{}, std::integral_constant<int, 256>{}, std::true_type{});  break;
+            case 2: launch_dense(std::false_type{}, std::integral_constant<int, 512>{}, std::false_type{}); break;
+            case 3: launch_dense(std::false_type{}, std::integral_constant<int, 512>{}, std::true_type{});  break;
+            case 4: launch_dense(std::true_type{},  std::integral_constant<int, 256>{}, std::false_type{}); break;
+            case 5: launch_dense(std::true_type{},  std::integral_constant<int, 256>{}, std::true_type{});  break;
+            case 6: launch_dense(std::true_type{},  std::integral_constant<int, 512>{}, std::false_type{}); break;
+            case 7: launch_dense(std::true_type{},  std::integral_constant<int, 512>{}, std::true_type{});  break;
         }
     } else if (w_router->type == GGML_TYPE_Q4_K) {
         if (n_experts == 256) {

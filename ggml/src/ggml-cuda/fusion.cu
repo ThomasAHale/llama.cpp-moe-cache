@@ -2700,11 +2700,11 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused F32/Q8_0/Q4_K router MUL_MAT ([ne00, 256|512] x [ne00, 1..8]) + optional CPY + topk_moe + optional slot_map GET_ROWS
+    // Fused F32/BF16/Q8_0/Q4_K router MUL_MAT ([ne00, 256|512] x [ne00, 1..8]) + optional CPY + topk_moe + optional slot_map GET_ROWS
     if (node->op == GGML_OP_MUL_MAT && !scaled_mm && !cuda_ctx->in_concurrent_event &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
             node->src[0] && node->src[1] &&
-            ((node->src[0]->type == GGML_TYPE_F32 && (node->src[0]->ne[0] % 4) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512)) ||
+            (((node->src[0]->type == GGML_TYPE_F32 || node->src[0]->type == GGML_TYPE_BF16) && (node->src[0]->ne[0] % 4) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512)) ||
              (node->src[0]->type == GGML_TYPE_Q8_0 && (node->src[0]->ne[0] % QK8_0) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512)) ||
              (node->src[0]->type == GGML_TYPE_Q4_K && (node->src[0]->ne[0] % QK_K) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512))) &&
             ggml_is_contiguous(node->src[0]) &&
@@ -4334,10 +4334,10 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             continue;
         }
 
-        // Keep inputs alive for Fused F32/Q8_0/Q4_K router MUL_MAT + [CPY] + topk_moe + [slot_map GET_ROWS].
+        // Keep inputs alive for Fused F32/BF16/Q8_0/Q4_K router MUL_MAT + [CPY] + topk_moe + [slot_map GET_ROWS].
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
                 cgraph->nodes[i]->src[0] &&
-                ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 && (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512)) ||
+                (((cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_BF16) && (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512)) ||
                  ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_K) &&
                   (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512))) &&
                 cgraph->nodes[i]->src[1] && cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 8 &&
