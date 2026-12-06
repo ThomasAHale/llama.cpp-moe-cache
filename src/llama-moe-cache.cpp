@@ -4886,14 +4886,29 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         (pimpl->sg_refresh_mode == 3 ||
          (pimpl->sg_refresh_mode == 2 && (!sg_refresh_edge_only_enabled() || sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size()))) ||
          (pimpl->sg_refresh_mode == 1 && sg_is_edge_tier_layer(il, (int32_t) pimpl->layers.size())));
-    const bool sg_direct = !sg_refresh_layer &&
-        il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].ig >= 0 &&
+    bool sg_layer_ready = false;
+    if (!sg_refresh_layer && il >= 0 && il < (int32_t) pimpl->layers.size() && pimpl->layers[il].ig >= 0 &&
+        pimpl->layers[il].slot_map_dev != nullptr && pimpl->layers[il].slot_map != nullptr) {
+        const auto & g_il = pimpl->groups[pimpl->layers[il].ig];
+        if (full_res_il || g_il.lru.n_filled == g_il.lru.capacity()) {
+            sg_layer_ready = true;
+        } else if (g_il.lru.n_filled > 0) {
+            const int32_t * sm = (const int32_t *) pimpl->layers[il].slot_map->data;
+            const int32_t ne = (int32_t) pimpl->layers[il].slot_map->ne[1];
+            const int32_t need = std::max<int32_t>(1, (int32_t) selected_experts->ne[0]);
+            int32_t n_res = 0;
+            for (int32_t e = 0; e < ne; ++e) {
+                if (sm[e] >= 0 && sm[e] < g_il.n_slots && ++n_res >= need) {
+                    sg_layer_ready = true;
+                    break;
+                }
+            }
+        }
+    }
+    const bool sg_direct = sg_layer_ready &&
         selected_experts->ne[1] > 0 && (full_res_il || selected_experts->ne[1] <= pimpl->supergraph_max_tok) &&
         (full_res_il || selected_experts->ne[1] <= 8 || (pimpl->sg_prompt && selected_experts->ne[1] > pimpl->sg_prompt_min)) &&
-        (full_res_il || pimpl->draft_mode || pimpl->is_supergraph_layer(il)) &&
-        pimpl->layers[il].slot_map_dev != nullptr &&
-        pimpl->groups[pimpl->layers[il].ig].lru.n_filled > 0 &&
-        (pimpl->n_zero > 0 || pimpl->groups[pimpl->layers[il].ig].lru.n_filled == pimpl->groups[pimpl->layers[il].ig].lru.capacity());
+        (full_res_il || pimpl->draft_mode || pimpl->is_supergraph_layer(il));
     ggml_tensor * cpu_map  = (!sg_direct && cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = sg_direct ? pimpl->layers[il].slot_map_dev :
         pimpl->get_slot_map(il, selected_experts->ne[1], selected_experts->ne[0], cpu_map != nullptr);
