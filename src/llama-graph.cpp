@@ -5016,14 +5016,25 @@ void llm_graph_context::build_sampling() const {
             ggml_tensor * logits_seq = ggml_view_1d(ctx0, logits_t, logits_t->ne[0], row * logits_t->nb[1]);
             ggml_format_name(logits_seq, "logits_seq_%d_%u", seq_id, i);
 
+            static const bool skip_draft_softmax = [] {
+                const char * v = getenv("LLAMA_DRAFT_SKIP_SOFTMAX");
+                return v && atoi(v) != 0;
+            }();
+            const bool compute_pre_prob = !(draft_mode && skip_draft_softmax);
+
             // Compute pre-sampling softmax/argmax BEFORE backend_apply (penalties can mutate logits_seq in-place)
-            ggml_tensor * probs_pre = ggml_soft_max(ctx0, logits_seq);
-            ggml_tensor * probs_2d  = ggml_reshape_2d(ctx0, probs_pre, 1, logits_seq->ne[0]);
-            ggml_tensor * top1_id   = ggml_argmax(ctx0, logits_seq);
-            ggml_tensor * top1_prob = ggml_get_rows(ctx0, probs_2d, top1_id);
-            outs[1] = probs_pre; ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
-            outs[1] = top1_id;   ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
-            outs[1] = top1_prob; ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            ggml_tensor * probs_2d  = nullptr;
+            ggml_tensor * top1_id   = nullptr;
+            ggml_tensor * top1_prob = nullptr;
+            if (compute_pre_prob) {
+                ggml_tensor * probs_pre = ggml_soft_max(ctx0, logits_seq);
+                probs_2d  = ggml_reshape_2d(ctx0, probs_pre, 1, logits_seq->ne[0]);
+                top1_id   = ggml_argmax(ctx0, logits_seq);
+                top1_prob = ggml_get_rows(ctx0, probs_2d, top1_id);
+                outs[1] = probs_pre; ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+                outs[1] = top1_id;   ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+                outs[1] = top1_prob; ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
+            }
 
             struct llama_sampler_data data = {
                 /*.logits       =*/ logits_seq,
@@ -5047,16 +5058,18 @@ void llm_graph_context::build_sampling() const {
                 outs[1] = data.sampled;
                 ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
 
-                ggml_tensor * pre_prob = ggml_get_rows(ctx0, probs_2d, data.sampled);
-                res->t_sampling_all.push_back(pre_prob);
-                res->t_sampling_all.push_back(top1_id);
-                res->t_sampling_all.push_back(top1_prob);
-                if (active) {
-                    res->t_sampled_pre_prob[row]  = pre_prob;
-                    res->t_sampled_top1_id[row]   = top1_id;
-                    res->t_sampled_top1_prob[row] = top1_prob;
+                if (compute_pre_prob) {
+                    ggml_tensor * pre_prob = ggml_get_rows(ctx0, probs_2d, data.sampled);
+                    res->t_sampling_all.push_back(pre_prob);
+                    res->t_sampling_all.push_back(top1_id);
+                    res->t_sampling_all.push_back(top1_prob);
+                    if (active) {
+                        res->t_sampled_pre_prob[row]  = pre_prob;
+                        res->t_sampled_top1_id[row]   = top1_id;
+                        res->t_sampled_top1_prob[row] = top1_prob;
+                    }
+                    outs[1] = pre_prob;  ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
                 }
-                outs[1] = pre_prob;  ggml_build_forward_select(gf, outs.data(), outs.size(), i_out);
             }
 
             if (data.probs != nullptr) {

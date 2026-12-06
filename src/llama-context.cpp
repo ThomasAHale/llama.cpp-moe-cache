@@ -1021,12 +1021,8 @@ void llama_context::synchronize() {
         return;
     }
 
+    // All sched_small slots share the exact same backend_ptrs as sched, so syncing sched syncs every backend once
     ggml_backend_sched_synchronize(sched.get());
-    for (auto & s : sched_small) {
-        if (s) {
-            ggml_backend_sched_synchronize(s.get());
-        }
-    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats

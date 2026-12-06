@@ -1544,7 +1544,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         }
     }
 
-    // Online Q6_K/Q8_0 -> Q5_K/Q4_K/Q3_K down-quantization of LM head (LLAMA_LM_HEAD_QUANT=q3_k|q4_k|q5_k, model-agnostic)
+    // Online Q6_K/Q8_0 -> Q5_K/Q4_K/Q3_K down-quantization of LM head (LLAMA_LM_HEAD_QUANT, LLAMA_DRAFT_LM_HEAD_QUANT, model-agnostic)
     static const ggml_type lm_head_quant = [] {
         const char * v = getenv("LLAMA_LM_HEAD_QUANT");
         if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
@@ -1552,12 +1552,34 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (v && (strcmp(v, "q5_k") == 0 || strcmp(v, "Q5_K") == 0)) { return GGML_TYPE_Q5_K; }
         return GGML_TYPE_COUNT;
     }();
-    if (lm_head_quant != GGML_TYPE_COUNT && tn.tensor == LLM_TENSOR_OUTPUT && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+    static const ggml_type draft_lm_head_quant = [] {
+        const char * v = getenv("LLAMA_DRAFT_LM_HEAD_QUANT");
+        if (v && (strcmp(v, "q3_k") == 0 || strcmp(v, "Q3_K") == 0)) { return GGML_TYPE_Q3_K; }
+        if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
+        return GGML_TYPE_COUNT;
+    }();
+    const bool is_small_draft_out = (t_meta.ne[0] <= 2048) &&
+        (tn.tensor == LLM_TENSOR_OUTPUT || (tn.tensor == LLM_TENSOR_TOKEN_EMBD && (flags & TENSOR_DUPLICATED)));
+    const ggml_type eff_lm_q = (draft_lm_head_quant != GGML_TYPE_COUNT && is_small_draft_out)
+        ? draft_lm_head_quant : (tn.tensor == LLM_TENSOR_OUTPUT ? lm_head_quant : GGML_TYPE_COUNT);
+    if (eff_lm_q != GGML_TYPE_COUNT && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0) &&
-            (t_meta.ne[0] % ggml_blck_size(lm_head_quant) == 0)) {
-        t_meta.type  = lm_head_quant;
-        t_meta.nb[0] = ggml_type_size(lm_head_quant);
-        t_meta.nb[1] = ggml_row_size(lm_head_quant, t_meta.ne[0]);
+            (t_meta.ne[0] % ggml_blck_size(eff_lm_q) == 0)) {
+        t_meta.type  = eff_lm_q;
+        t_meta.nb[0] = ggml_type_size(eff_lm_q);
+        t_meta.nb[1] = ggml_row_size(eff_lm_q, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    }
+    static const bool draft_attn_v_q4k = [] {
+        const char * v = getenv("LLAMA_DRAFT_ATTN_V_Q4K");
+        return v && atoi(v) != 0;
+    }();
+    if (draft_attn_v_q4k && tn.tensor == LLM_TENSOR_ATTN_V && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            t_meta.type == GGML_TYPE_Q6_K && t_meta.ne[0] <= 2048 && (t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q4_K) == 0)) {
+        t_meta.type  = GGML_TYPE_Q4_K;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q4_K);
+        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q4_K, t_meta.ne[0]);
         t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
@@ -1669,7 +1691,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     // if duplicated, check if the original tensor was allocated in the same buffer type context and avoid creating a new one
     if (flags & TENSOR_DUPLICATED) {
         ggml_tensor * t = ggml_get_tensor(ctx, tn.str().c_str());
-        if (t) {
+        if (t && t->type == t_meta.type) {
             return t;
         }
     }
