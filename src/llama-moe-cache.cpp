@@ -1273,7 +1273,7 @@ struct llama_moe_cache::impl {
     }
     static bool is_gpu_requant_pair(ggml_type dst_t, ggml_type src_t) {
         return (dst_t == GGML_TYPE_Q3_K || dst_t == GGML_TYPE_Q2_K) &&
-               (src_t == GGML_TYPE_Q4_K || src_t == GGML_TYPE_Q5_K);
+               (src_t == GGML_TYPE_Q4_K || src_t == GGML_TYPE_Q5_K || src_t == GGML_TYPE_Q6_K);
     }
     // Deterministic Cache-Aware Routing (near-lossless): LLAMA_MOE_CACHE_ROUTE_BIAS=alpha (e.g. 0.05..1.00)
     const float   route_bias_alpha = [] { const char * v = getenv("LLAMA_MOE_CACHE_ROUTE_BIAS"); return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f; }();
@@ -2147,7 +2147,7 @@ struct llama_moe_cache::impl {
             }
             const bool is_edge = (sg_et_lo_q > 0 && l0 < sg_et_lo_q) || (sg_et_hi_q > 0 && l0 >= (int32_t) model.layers.size() - sg_et_hi_q);
             if (sg_edge_quant_bt != GGML_TYPE_COUNT && is_supergraph_layer(l0) && is_edge &&
-                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K)) {
+                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K)) {
                 const bool is_down = (t == model.layers[l0].ffn_down_exps);
                 const ggml_type bt = (is_down && sg_edge_quant_gu_mode == 1) ? GGML_TYPE_Q3_K : sg_edge_quant_bt;
                 if (t->ne[0] % ggml_blck_size(bt) == 0) {
@@ -2155,7 +2155,7 @@ struct llama_moe_cache::impl {
                 }
             }
             if (sg_quant_bt != GGML_TYPE_COUNT && is_supergraph_layer(l0) && !is_edge &&
-                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K)) {
+                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K)) {
                 const bool is_down = (t == model.layers[l0].ffn_down_exps);
                 const ggml_type bt = (is_down && sg_quant_gu_mode == 2) ? t->type :
                                      (is_down && sg_quant_gu_mode == 3) ? GGML_TYPE_IQ3_XXS :

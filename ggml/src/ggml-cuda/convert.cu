@@ -844,7 +844,7 @@ static __device__ __forceinline__ float make_qx_quants_dev(
     return scale;
 }
 
-template <bool is_q5_k>
+template <int src_k>
 static __global__ void requant_k_to_q3_k_kernel(const void * __restrict__ vx, block_q3_K * __restrict__ y, const int64_t nb) {
     const int64_t ib = blockIdx.x;
     if (ib >= nb) { return; }
@@ -856,7 +856,9 @@ static __global__ void requant_k_to_q3_k_kernel(const void * __restrict__ vx, bl
     __shared__ float  s_sw[16];
     __shared__ int8_t s_qsc[16];
 
-    if constexpr (is_q5_k) {
+    if constexpr (src_k == 6) {
+        dequantize_q6_K<float>(vx, ib, xs, tid);
+    } else if constexpr (src_k == 5) {
         dequantize_q5_K<float>(vx, ib, xs, tid);
     } else {
         if (tid < 32) {
@@ -927,10 +929,12 @@ static __global__ void requant_k_to_q3_k_kernel(const void * __restrict__ vx, bl
 void ggml_cuda_requant_k_to_q3_k(const void * vx_d, void * dst_d, ggml_type src_type, int64_t nelem, cudaStream_t stream) {
     const int64_t nb = nelem / QK_K;
     if (nb <= 0) { return; }
-    if (src_type == GGML_TYPE_Q5_K) {
-        requant_k_to_q3_k_kernel<true><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
+    if (src_type == GGML_TYPE_Q6_K) {
+        requant_k_to_q3_k_kernel<6><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
+    } else if (src_type == GGML_TYPE_Q5_K) {
+        requant_k_to_q3_k_kernel<5><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
     } else {
-        requant_k_to_q3_k_kernel<false><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
+        requant_k_to_q3_k_kernel<4><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q3_K *) dst_d, nb);
     }
 }
 
@@ -1056,7 +1060,7 @@ static __device__ __forceinline__ float make_qkx2_q2_dev(const float * __restric
     return scale;
 }
 
-template <bool is_q5_k>
+template <int src_k>
 static __global__ void requant_k_to_q2_k_kernel(const void * __restrict__ vx, block_q2_K * __restrict__ y, const int64_t nb) {
     const int64_t ib = blockIdx.x;
     if (ib >= nb) { return; }
@@ -1068,7 +1072,9 @@ static __global__ void requant_k_to_q2_k_kernel(const void * __restrict__ vx, bl
     __shared__ float   s_mn[16];
     __shared__ float   s_sw[16];
 
-    if constexpr (is_q5_k) {
+    if constexpr (src_k == 6) {
+        dequantize_q6_K<float>(vx, ib, xs, tid);
+    } else if constexpr (src_k == 5) {
         dequantize_q5_K<float>(vx, ib, xs, tid);
     } else {
         if (tid < 32) {
@@ -1118,9 +1124,11 @@ static __global__ void requant_k_to_q2_k_kernel(const void * __restrict__ vx, bl
 void ggml_cuda_requant_k_to_q2_k(const void * vx_d, void * dst_d, ggml_type src_type, int64_t nelem, cudaStream_t stream) {
     const int64_t nb = nelem / QK_K;
     if (nb <= 0) { return; }
-    if (src_type == GGML_TYPE_Q5_K) {
-        requant_k_to_q2_k_kernel<true><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
+    if (src_type == GGML_TYPE_Q6_K) {
+        requant_k_to_q2_k_kernel<6><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
+    } else if (src_type == GGML_TYPE_Q5_K) {
+        requant_k_to_q2_k_kernel<5><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
     } else {
-        requant_k_to_q2_k_kernel<false><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
+        requant_k_to_q2_k_kernel<4><<<(unsigned) nb, 64, 0, stream>>>(vx_d, (block_q2_K *) dst_d, nb);
     }
 }

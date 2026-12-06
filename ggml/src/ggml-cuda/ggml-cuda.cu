@@ -4994,7 +4994,7 @@ static bool ggml_backend_cuda_set_tensor_requant_async(
     const ggml_type src_type = (ggml_type) src_type_int;
     const bool same_type_copy = (src_type == dst_tensor->type && backend == nullptr);
     if (!same_type_copy &&
-        ((src_type != GGML_TYPE_Q4_K && src_type != GGML_TYPE_Q5_K) ||
+        ((src_type != GGML_TYPE_Q4_K && src_type != GGML_TYPE_Q5_K && src_type != GGML_TYPE_Q6_K) ||
          (dst_tensor->type != GGML_TYPE_Q3_K && dst_tensor->type != GGML_TYPE_Q2_K) || (nelem % QK_K) != 0)) {
         return false;
     }

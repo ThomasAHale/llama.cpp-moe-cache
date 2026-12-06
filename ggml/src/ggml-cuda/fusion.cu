@@ -3067,7 +3067,8 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             const ggml_tensor * mul1_node = cgraph->nodes[i + 1];
             const ggml_tensor * silu_node = cgraph->nodes[silu_idx];
             ggml_tensor *       mul2_node = cgraph->nodes[mul2_idx];
-            if (ggml_get_unary_op(silu_node) == GGML_UNARY_OP_SILU) {
+            const ggml_unary_op uop = ggml_get_unary_op(silu_node);
+            if (uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID) {
                 const ggml_tensor * x = norm_node->src[0];
                 const ggml_tensor * w = (mul1_node->src[0] == norm_node) ? mul1_node->src[1] :
                                         (mul1_node->src[1] == norm_node) ? mul1_node->src[0] : nullptr;
@@ -3082,7 +3083,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                     ggml_are_same_shape(x, g) && ggml_are_same_shape(x, mul2_node) &&
                     w->ne[0] == x->ne[0] && w->ne[1] == 1 && w->ne[2] == 1 && w->ne[3] == 1 &&
                     ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_nodes, &mul2_idx, 1)) {
-                    ggml_cuda_op_rms_norm_gated_fused(*cuda_ctx, norm_node, w, g, mul2_node);
+                    ggml_cuda_op_rms_norm_gated_fused(*cuda_ctx, norm_node, w, g, mul2_node, uop == GGML_UNARY_OP_SIGMOID);
                     return n_nodes - 1;
                 }
             }
@@ -3935,7 +3936,8 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             const ggml_op ops5[5]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
             const ggml_op ops4[4]  = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
             if (ggml_can_fuse_subgraph(cgraph, i, n_nodes, has_reshape ? ops5 : ops4, &mul2_idx, 1) &&
-                ggml_get_unary_op(cgraph->nodes[silu_idx]) == GGML_UNARY_OP_SILU) {
+                (ggml_get_unary_op(cgraph->nodes[silu_idx]) == GGML_UNARY_OP_SILU ||
+                 ggml_get_unary_op(cgraph->nodes[silu_idx]) == GGML_UNARY_OP_SIGMOID)) {
                 add_alloc_deps(i, i + n_nodes - 1);
                 i += n_nodes - 1;
                 continue;

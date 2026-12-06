@@ -1278,7 +1278,7 @@ void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
     }
 }
 
-template <int block_size, bool do_vec>
+template <int block_size, bool do_vec, bool use_sigmoid = false>
 static __global__ void rms_norm_gated_f32(
         const float * __restrict__ x,
         const float * __restrict__ w,
@@ -1326,10 +1326,17 @@ static __global__ void rms_norm_gated_f32(
             const float4 xv = single_pass ? xv_reg : x4[i];
             const float4 wv = single_pass ? wv_reg : w4[i];
             const float4 gv = single_pass ? gv_reg : g4[i];
-            const float sx = fast_silu(gv.x);
-            const float sy = fast_silu(gv.y);
-            const float sz = fast_silu(gv.z);
-            const float sw = fast_silu(gv.w);
+            auto gate_act = [](float v) -> float {
+                if constexpr (use_sigmoid) {
+                    return 1.0f / (1.0f + expf(-v));
+                } else {
+                    return v / (1.0f + expf(-v));
+                }
+            };
+            const float sx = gate_act(gv.x);
+            const float sy = gate_act(gv.y);
+            const float sz = gate_act(gv.z);
+            const float sw = gate_act(gv.w);
             const float4 ov = make_float4(scale * xv.x * wv.x * sx,
                                           scale * xv.y * wv.y * sy,
                                           scale * xv.z * wv.z * sz,
@@ -1348,7 +1355,8 @@ static __global__ void rms_norm_gated_f32(
         const float scale = rsqrtf(tmp / ncols + eps);
         for (int col = tid; col < ncols; col += block_size) {
             const float gv = gr[col];
-            dr[col] = scale * xr[col] * w[col] * (gv / (1.0f + expf(-gv)));
+            const float act = use_sigmoid ? (1.0f / (1.0f + expf(-gv))) : (gv / (1.0f + expf(-gv)));
+            dr[col] = scale * xr[col] * w[col] * act;
         }
     }
 }
@@ -1357,7 +1365,8 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
                                        ggml_tensor *               norm_node,
                                        const ggml_tensor *         w_src,
                                        const ggml_tensor *         gate_src,
-                                       ggml_tensor *               dst) {
+                                       ggml_tensor *               dst,
+                                       bool                        use_sigmoid) {
     const ggml_tensor * x = norm_node->src[0];
     float eps = 0.0f;
     memcpy(&eps, norm_node->op_params, sizeof(float));
@@ -1376,31 +1385,35 @@ void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
         q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
     }
 
-    if (do_vec && ncols <= 128) {
-        constexpr int bs = 32;
-        rms_norm_gated_f32<bs, true><<<nrows, bs, 0, stream>>>(
-            (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
-    } else if (ncols <= 256) {
-        constexpr int bs = 64;
-        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
-        if (do_vec) {
-            rms_norm_gated_f32<bs, true><<<nrows, bs, shmem, stream>>>(
+    auto dispatch = [&](auto sig_tag) {
+        constexpr bool k_sig = decltype(sig_tag)::value;
+        if (do_vec && ncols <= 128) {
+            constexpr int bs = 32;
+            rms_norm_gated_f32<bs, true, k_sig><<<nrows, bs, 0, stream>>>(
                 (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
+        } else if (ncols <= 256) {
+            constexpr int bs = 64;
+            const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+            if (do_vec) {
+                rms_norm_gated_f32<bs, true, k_sig><<<nrows, bs, shmem, stream>>>(
+                    (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
+            } else {
+                rms_norm_gated_f32<bs, false, k_sig><<<nrows, bs, shmem, stream>>>(
+                    (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, nullptr, ncols, eps);
+            }
         } else {
-            rms_norm_gated_f32<bs, false><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, nullptr, ncols, eps);
+            constexpr int bs = 256;
+            const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+            if (do_vec) {
+                rms_norm_gated_f32<bs, true, k_sig><<<nrows, bs, shmem, stream>>>(
+                    (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
+            } else {
+                rms_norm_gated_f32<bs, false, k_sig><<<nrows, bs, shmem, stream>>>(
+                    (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, nullptr, ncols, eps);
+            }
         }
-    } else {
-        constexpr int bs = 256;
-        const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
-        if (do_vec) {
-            rms_norm_gated_f32<bs, true><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, q8_1_d, ncols, eps);
-        } else {
-            rms_norm_gated_f32<bs, false><<<nrows, bs, shmem, stream>>>(
-                (const float *) x->data, (const float *) w_src->data, (const float *) gate_src->data, (float *) dst->data, nullptr, ncols, eps);
-        }
-    }
+    };
+    if (use_sigmoid) { dispatch(std::true_type{}); } else { dispatch(std::false_type{}); }
 
     if (q8_1_d != nullptr) {
         auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];

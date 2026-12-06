@@ -34,12 +34,13 @@ void ggml_cuda_op_gdn_alpha_gate_fused(ggml_backend_cuda_context & ctx,
                                        const ggml_tensor *         b_src = nullptr,
                                        ggml_tensor *               beta_dst = nullptr);
 
-// Gated RMSNorm fusion: out = (rms_norm(x, eps) * w) * silu(gate).
+// Gated RMSNorm fusion: out = (rms_norm(x, eps) * w) * (silu|sigmoid)(gate).
 void ggml_cuda_op_rms_norm_gated_fused(ggml_backend_cuda_context & ctx,
                                        ggml_tensor *               norm_node,
                                        const ggml_tensor *         w_src,
                                        const ggml_tensor *         gate_src,
-                                       ggml_tensor *               dst);
+                                       ggml_tensor *               dst,
+                                       bool                        use_sigmoid = false);
 
 // Broadcast scalar sigmoid-gate + optional add: dst = x * sigmoid(s[row]) [+ add_src].
 void ggml_cuda_op_scalar_sigmoid_mul_add_fused(ggml_backend_cuda_context & ctx,
