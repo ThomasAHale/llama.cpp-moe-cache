@@ -2137,14 +2137,38 @@ struct llama_moe_cache::impl {
         if (edge_quant_bt != GGML_TYPE_COUNT) { ggml_quantize_init(edge_quant_bt); }
         if (sg_quant_gu_mode == 3 || edge_quant_gu_mode == 3) { ggml_quantize_init(GGML_TYPE_IQ3_XXS); }
         if (edge_quant_gu_mode == 4 || edge_quant_gu_mode == 5) { ggml_quantize_init(GGML_TYPE_Q4_K); }
+        const ggml_type tid_quant_bt = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_TID_QUANT");
+            if (!v || !*v) { return GGML_TYPE_COUNT; }
+            if (strcmp(v, "q4_k") == 0) { return GGML_TYPE_Q4_K; }
+            if (strcmp(v, "q3_k") == 0) { return GGML_TYPE_Q3_K; }
+            if (strcmp(v, "q2_k") == 0 || strcmp(v, "q2_k_gu") == 0) { return GGML_TYPE_Q2_K; }
+            return GGML_TYPE_COUNT;
+        }();
+        const int tid_quant_gu_mode = [] {
+            const char * v = getenv("LLAMA_MOE_CACHE_TID_QUANT");
+            if (v && strcmp(v, "q2_k_gu") == 0) { return 1; }
+            return 0;
+        }();
+        auto is_rq_src = [](ggml_type tp) -> bool {
+            return tp == GGML_TYPE_Q4_K || tp == GGML_TYPE_Q5_K || tp == GGML_TYPE_Q6_K ||
+                   tp == GGML_TYPE_MXFP4 || tp == GGML_TYPE_IQ4_XS;
+        };
         auto bank_type_for = [&](const group & g, const ggml_tensor * t) -> ggml_type {
             const int32_t l0 = g.layers[0];
             if (model.layers[l0].ffn_gate_tid2eid != nullptr) {
-                return t->type; // keep hash-routed tier-4 layers lossless native
+                if (tid_quant_bt != GGML_TYPE_COUNT && is_rq_src(t->type)) {
+                    const bool is_down = (t == model.layers[l0].ffn_down_exps);
+                    const ggml_type bt = (is_down && tid_quant_gu_mode == 1) ? GGML_TYPE_Q3_K : tid_quant_bt;
+                    if (t->ne[0] % ggml_blck_size(bt) == 0) {
+                        return bt;
+                    }
+                }
+                return t->type; // keep hash-routed tier-4 layers lossless native by default
             }
             if (edge_quant_bt != GGML_TYPE_COUNT && !is_supergraph_layer(l0) &&
                 !(edge_keep_ends && (l0 == 0 || l0 == (int32_t) model.layers.size() - 1)) &&
-                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K)) {
+                is_rq_src(t->type)) {
                 const bool is_down = (t == model.layers[l0].ffn_down_exps);
                 const bool is_end_layer = (l0 == 0 || l0 == (int32_t) model.layers.size() - 1);
                 const ggml_type bt = (is_down && edge_quant_gu_mode == 2) ? t->type :
@@ -2157,7 +2181,7 @@ struct llama_moe_cache::impl {
             }
             const bool is_edge = (sg_et_lo_q > 0 && l0 < sg_et_lo_q) || (sg_et_hi_q > 0 && l0 >= (int32_t) model.layers.size() - sg_et_hi_q);
             if (sg_edge_quant_bt != GGML_TYPE_COUNT && is_supergraph_layer(l0) && is_edge &&
-                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K)) {
+                is_rq_src(t->type)) {
                 const bool is_down = (t == model.layers[l0].ffn_down_exps);
                 const ggml_type bt = (is_down && sg_edge_quant_gu_mode == 1) ? GGML_TYPE_Q3_K : sg_edge_quant_bt;
                 if (t->ne[0] % ggml_blck_size(bt) == 0) {
@@ -2165,7 +2189,7 @@ struct llama_moe_cache::impl {
                 }
             }
             if (sg_quant_bt != GGML_TYPE_COUNT && is_supergraph_layer(l0) && !is_edge &&
-                (t->type == GGML_TYPE_Q4_K || t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K)) {
+                is_rq_src(t->type)) {
                 const bool is_down = (t == model.layers[l0].ffn_down_exps);
                 const ggml_type bt = (is_down && sg_quant_gu_mode == 2) ? t->type :
                                      (is_down && sg_quant_gu_mode == 3) ? GGML_TYPE_IQ3_XXS :
@@ -2883,7 +2907,19 @@ struct llama_moe_cache::impl {
                             const ggml_tensor * w = l.experts[ip];
                             ggml_tensor * bank = g.banks[ip];
                             const size_t exp_sz = w->nb[2];
-                            if (reader && reader->ok && bank->type == w->type) {
+                            if (bank->type != w->type && devices[g.id].requant_fn && is_gpu_requant_pair(bank->type, w->type)) {
+                                const size_t dst_sz = bank->nb[2];
+                                const int64_t nelem = w->ne[0] * w->ne[1];
+                                std::vector<uint8_t> tmp(exp_sz);
+                                for (int32_t e = 0; e < n_exp; ++e) {
+                                    const uint8_t * s = (const uint8_t *) w->data + (size_t) e * exp_sz;
+                                    const uint8_t * src_p = (reader && reader->ok && reader->read_to_host(s, exp_sz, tmp.data())) ? tmp.data() : s;
+                                    devices[g.id].requant_fn(devices[g.id].backend, bank, src_p, (size_t) (slot + e) * dst_sz, (int) w->type, exp_sz, nelem);
+                                }
+                                if (!(reader && reader->ok)) {
+                                    evict_mr.push_back({ (const uint8_t *) w->data, (size_t) n_exp * exp_sz });
+                                }
+                            } else if (reader && reader->ok && bank->type == w->type) {
                                 preload_ranges.push_back({ bank, (size_t) slot * exp_sz, (const uint8_t *) w->data, (size_t) n_exp * exp_sz });
                             } else {
                                 ggml_backend_tensor_set(bank, w->data, (size_t) slot * exp_sz, (size_t) n_exp * exp_sz);
