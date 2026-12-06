@@ -3831,7 +3831,27 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     if (const int n_ass = ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ true)) {
-        ggml_cuda_op_affine_sigmoid_scale(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + n_ass - 3], cgraph->nodes[i + n_ass - 1]);
+        ggml_tensor * post_scale = cgraph->nodes[i + n_ass - 1];
+        if (i + n_ass < cgraph->n_nodes && cgraph->nodes[i + n_ass]->op == GGML_OP_DSV4_HC_COMB) {
+            ggml_tensor * comb = cgraph->nodes[i + n_ass];
+            const ggml_tensor * mul_n = cgraph->nodes[i];
+            const ggml_tensor * add_n = cgraph->nodes[i + n_ass - 3];
+            const ggml_tensor * x_v   = mul_n->src[0];
+            const ggml_tensor * s_v   = mul_n->src[1];
+            const ggml_tensor * b_v   = (add_n->src[0] == mul_n) ? add_n->src[1] : add_n->src[0];
+            if (x_v && s_v && b_v &&
+                x_v->view_src == comb->src[0] && x_v->view_offs == 4 * sizeof(float) && x_v->ne[0] == 4 &&
+                s_v->view_src == comb->src[1] && s_v->view_offs == 1 * sizeof(float) && s_v->ne[0] == 1 &&
+                b_v->view_src == comb->src[2] && b_v->view_offs == 4 * sizeof(float) && b_v->ne[0] == 4 &&
+                post_scale->ne[0] == 4 && post_scale->ne[1] == comb->ne[2] && post_scale->ne[2] == 1 && post_scale->ne[3] == 1) {
+                const int outs_cp[2] = { i + n_ass - 1, i + n_ass };
+                if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ass + 1, outs_cp, 2)) {
+                    ggml_cuda_op_dsv4_hc_comb(*cuda_ctx, comb, post_scale);
+                    return n_ass;
+                }
+            }
+        }
+        ggml_cuda_op_affine_sigmoid_scale(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + n_ass - 3], post_scale);
         return n_ass - 1;
     }
 
@@ -4443,10 +4463,16 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
-        // Keep inputs of MUL -> [VIEW ->] ADD -> SIGMOID -> SCALE alive until SCALE.
+        // Keep inputs of MUL -> [VIEW ->] ADD -> SIGMOID -> SCALE [-> DSV4_HC_COMB] alive.
         if (const int n_ass = ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ false)) {
-            add_alloc_deps(i, i + n_ass - 1);
-            i += n_ass - 1;
+            if (i + n_ass < cgraph->n_nodes && cgraph->nodes[i + n_ass]->op == GGML_OP_DSV4_HC_COMB) {
+                params->add_alloc_dep(params->user_data, cgraph->nodes[i + n_ass - 1], cgraph->nodes[i + n_ass]);
+                add_alloc_deps(i, i + n_ass);
+                i += n_ass;
+            } else {
+                add_alloc_deps(i, i + n_ass - 1);
+                i += n_ass - 1;
+            }
             continue;
         }
 

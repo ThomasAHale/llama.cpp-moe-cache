@@ -47,7 +47,12 @@ static __global__ void dsv4_hc_comb_f32(
         int64_t sd1,
         int64_t sd2,
         float eps,
-        int32_t n_iter) {
+        int32_t n_iter,
+        float * post_dst,
+        int64_t sp0,
+        int64_t sp1,
+        float post_scale,
+        float post_bias) {
     constexpr int comb_offset = 2*DSV4_HC;
 
     ggml_cuda_pdl_lc();
@@ -58,6 +63,14 @@ static __global__ void dsv4_hc_comb_f32(
     }
 
     ggml_cuda_pdl_sync();
+
+    if (post_dst != nullptr) {
+        const float scale_post = scale[1 * ss0];
+        for (int idst = 0; idst < DSV4_HC; ++idst) {
+            const float v = mixes[(DSV4_HC + idst) * sm0 + it * sm1] * scale_post + base[(DSV4_HC + idst) * sb0];
+            post_dst[idst * sp0 + it * sp1] = post_scale * (1.0f / (1.0f + expf(-v))) + post_bias;
+        }
+    }
 
     const float scale_comb = scale[2*ss0];
     float comb[DSV4_HC*DSV4_HC];
@@ -250,7 +263,7 @@ static __global__ void dsv4_hc_post_f32(
     dst[i0*sd0 + idst*sd1 + it*sd2] = sum;
 }
 
-void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * post_dst) {
     const ggml_tensor * mixes = dst->src[0];
     const ggml_tensor * scale = dst->src[1];
     const ggml_tensor * base  = dst->src[2];
@@ -278,6 +291,12 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
     const float eps = ggml_get_op_params_f32(dst, 0);
     const int32_t n_iter = ggml_get_op_params_i32(dst, 1);
 
+    float * post_ptr = post_dst ? (float *) post_dst->data : nullptr;
+    const int64_t sp0 = post_dst ? (int64_t) (post_dst->nb[0] / sizeof(float)) : 0;
+    const int64_t sp1 = post_dst ? (int64_t) (post_dst->nb[1] / sizeof(float)) : 0;
+    const float post_scale = post_dst ? ggml_get_op_params_f32(post_dst, 0) : 0.0f;
+    const float post_bias  = post_dst ? ggml_get_op_params_f32(post_dst, 1) : 0.0f;
+
     const int block_size = 256;
     const dim3 block_dims(block_size, 1, 1);
     const dim3 grid_dims((n_tokens + block_size - 1) / block_size, 1, 1);
@@ -290,7 +309,8 @@ void ggml_cuda_op_dsv4_hc_comb(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbs0 / sizeof(float),
             nbb0 / sizeof(float),
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
-            eps, n_iter);
+            eps, n_iter,
+            post_ptr, sp0, sp1, post_scale, post_bias);
 }
 
 void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
