@@ -4051,10 +4051,11 @@ private:
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
-            const bool keep_dft_kv  = !draft.empty() &&
+            const bool keep_dft_kv  = (ctx_dft && !common_speculative_are_compatible(llama_get_model(ctx_tgt), llama_get_model(ctx_dft))) ||
+                (!draft.empty() &&
                 ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
                 params_base.speculative.types.size() == 1 &&
-                params_base.speculative.types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE;
+                params_base.speculative.types[0] == COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE);
 
             if (ctx_dft && !keep_dft_kv) {
                 if (use_ckpt_dft) {

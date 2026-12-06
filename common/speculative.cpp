@@ -442,15 +442,27 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 }
 
                 bool eval_ok = true;
-                for (size_t off = lcp; off < want.size(); off += (size_t) dft_n_batch) {
-                    const size_t end = std::min(want.size(), off + (size_t) dft_n_batch);
-                    batch.clear();
-                    for (size_t k = off; k < end; ++k) {
+                if (want.size() - lcp <= 4) {
+                    // Feed 1 token at a time so ctx_dft keeps its n_tokens==1 GPU graph hot
+                    for (size_t k = lcp; k < want.size(); ++k) {
+                        batch.clear();
                         batch.add(want[k], (llama_pos) k, seq_id, k + 1 == want.size());
+                        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                            eval_ok = false;
+                            break;
+                        }
                     }
-                    if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
-                        eval_ok = false;
-                        break;
+                } else {
+                    for (size_t off = lcp; off < want.size(); off += (size_t) dft_n_batch) {
+                        const size_t end = std::min(want.size(), off + (size_t) dft_n_batch);
+                        batch.clear();
+                        for (size_t k = off; k < end; ++k) {
+                            batch.add(want[k], (llama_pos) k, seq_id, k + 1 == want.size());
+                        }
+                        if (llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get()) != 0) {
+                            eval_ok = false;
+                            break;
+                        }
                     }
                 }
                 if (!eval_ok) {

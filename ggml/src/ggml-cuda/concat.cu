@@ -325,6 +325,25 @@ void ggml_cuda_op_concat(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(src0->type == src1->type);
     GGML_ASSERT(dst->type  == src0->type);
 
+    if (dim >= 1 && dim <= 2 &&
+        ggml_is_contiguous_to_3(src0) && ggml_is_contiguous_to_3(src1) && ggml_is_contiguous_to_3(dst) &&
+        (!ggml_is_quantized(src0->type) || (src0->ne[0] % ggml_blck_size(src0->type) == 0 && src1->ne[0] % ggml_blck_size(src1->type) == 0))) {
+        const size_t row_bytes = ggml_row_size(dst->type, dst->ne[0]);
+        const uintptr_t a0 = (uintptr_t) src0->data;
+        const uintptr_t a1 = (uintptr_t) src1->data;
+        const uintptr_t ad = (uintptr_t) dst->data;
+        if ((row_bytes & 15) == 0 && (src0->nb[3] & 15) == 0 && (src1->nb[3] & 15) == 0 && (dst->nb[3] & 15) == 0 &&
+            (a0 & 15) == 0 && (a1 & 15) == 0 && (ad & 15) == 0) {
+            concat_cont_cuda<uint4>(src0, src1, dst, dim, stream);
+            return;
+        }
+        if ((row_bytes & 7) == 0 && (src0->nb[3] & 7) == 0 && (src1->nb[3] & 7) == 0 && (dst->nb[3] & 7) == 0 &&
+            (a0 & 7) == 0 && (a1 & 7) == 0 && (ad & 7) == 0) {
+            concat_cont_cuda<uint64_t>(src0, src1, dst, dim, stream);
+            return;
+        }
+    }
+
     if (ggml_is_quantized(src0->type)) {
         if (dim == 3) {
             GGML_ASSERT(ggml_is_contiguous(src0));
