@@ -1183,6 +1183,7 @@ struct llama_moe_cache::impl {
     int64_t sg_last_full_step = 0;
     int64_t sg_last_edge_step = 0;
     int32_t sg_refresh_mode = 0; // 0=normal SG, 1=edge-only refresh, 2=full refresh, 3=prompt-tail unmasked
+    int32_t sg_last_decode_mode = -1; // preserves sched_small[1..8] across transient prompt 0->3->0 flips
     int32_t sg_d2h_mode = 0;     // 0=none, 1=edge, 2=full, 3=prompt-sum
     int64_t sg_d2h_step = 0;     // decode step at which async D2H was enqueued
     bool    sg_prompt_active = false;
@@ -3142,13 +3143,14 @@ struct llama_moe_cache::impl {
         const bool sg = is_supergraph_layer(il);
         if (l.route_bias != nullptr) {
             const float hi = sg ? 0.0f : (1.0f + route_bias_alpha);
-            const float lo = sg ? -1e6f : 1.0f;
+            const float lo = sg ? -1024.0f : 1.0f;
             const bool has_exp_b = sg && l.exp_probs_b_host.size() == ne;
             // Use pageable route_bias_host so cudaMemcpyAsync stages before returning (prevents pinned reuse race)
             float * rb = l.route_bias_host.data();
             bool changed = false;
             for (size_t e = 0; e < ne; ++e) {
-                const float v = slots[e] < g.n_slots ? (has_exp_b ? l.exp_probs_b_host[e] : hi) : lo;
+                const float eb = has_exp_b ? l.exp_probs_b_host[e] : 0.0f;
+                const float v  = slots[e] < g.n_slots ? (has_exp_b ? eb : hi) : (has_exp_b ? (lo + eb) : lo);
                 if (rb[e] != v) {
                     rb[e] = v;
                     changed = true;
@@ -4712,7 +4714,12 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
         pimpl->sg_refresh_mode   = ((pimpl->sg_prompt && n_tokens >= pimpl->sg_prompt_min) || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
         if (!(pimpl->sg_prompt && n_tokens >= pimpl->sg_prompt_min) || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
                 pimpl->sg_d2h_mode != 3 || (n_outputs == 0 && pimpl->sg_prompt_chunks < 2)) {
-            return tid_topo_changed || pimpl->sg_refresh_mode != prev;
+            if (!pimpl->sg_prompt_active) {
+        const int32_t prev_dec = pimpl->sg_last_decode_mode;
+        pimpl->sg_last_decode_mode = pimpl->sg_refresh_mode;
+        return tid_topo_changed || (prev_dec >= 0 && pimpl->sg_refresh_mode != prev_dec);
+    }
+    return tid_topo_changed || pimpl->sg_refresh_mode != prev;
         }
         pimpl->sg_prompt_staged = true; // fall through once to stage prompt-hot experts during multi-chunk prefill
     } else if (pimpl->sg_async_refresh) {
@@ -4742,7 +4749,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
             pimpl->sg_last_full_step = step;
             pimpl->sg_last_edge_step = step;
             pimpl->sg_refresh_mode = 2;
-            return tid_topo_changed || pimpl->sg_refresh_mode != prev;
+            const int32_t prev_dec = pimpl->sg_last_decode_mode;
+            pimpl->sg_last_decode_mode = pimpl->sg_refresh_mode;
+            return tid_topo_changed || (prev_dec >= 0 && pimpl->sg_refresh_mode != prev_dec);
         }
         pimpl->sg_refresh_mode = 0;
     } else {
@@ -4755,7 +4764,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
         const bool edge_ref = pimpl->sg_refresh_edge_n > 0 &&
             (first_decode || (step % pimpl->sg_refresh_edge_n) < n_tokens);
         pimpl->sg_refresh_mode = full_ref ? 2 : (edge_ref ? 1 : 0);
-        return tid_topo_changed || pimpl->sg_refresh_mode != prev;
+        const int32_t prev_dec = pimpl->sg_last_decode_mode;
+        pimpl->sg_last_decode_mode = pimpl->sg_refresh_mode;
+        return tid_topo_changed || (prev_dec >= 0 && pimpl->sg_refresh_mode != prev_dec);
     }
 
     if (pimpl->sg_async_refresh) {
@@ -4897,10 +4908,20 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
                 } else {
                     pimpl->sg_stage_done = std::make_shared<std::atomic<bool>>(false);
                     pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding);
-                    return tid_topo_changed || pimpl->sg_refresh_mode != prev;
+                    if (!pimpl->sg_prompt_active) {
+        const int32_t prev_dec = pimpl->sg_last_decode_mode;
+        pimpl->sg_last_decode_mode = pimpl->sg_refresh_mode;
+        return tid_topo_changed || (prev_dec >= 0 && pimpl->sg_refresh_mode != prev_dec);
+    }
+    return tid_topo_changed || pimpl->sg_refresh_mode != prev;
                 }
             } else if (mode != 4) {
-                return tid_topo_changed || pimpl->sg_refresh_mode != prev;
+                if (!pimpl->sg_prompt_active) {
+        const int32_t prev_dec = pimpl->sg_last_decode_mode;
+        pimpl->sg_last_decode_mode = pimpl->sg_refresh_mode;
+        return tid_topo_changed || (prev_dec >= 0 && pimpl->sg_refresh_mode != prev_dec);
+    }
+    return tid_topo_changed || pimpl->sg_refresh_mode != prev;
             }
         }
 
@@ -5152,6 +5173,11 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
                 pimpl->worker_push_stage(std::move(stage), pimpl->sg_stage_done, &pimpl->sg_stage_outstanding, std::move(h2d));
             }
         }
+    }
+    if (!pimpl->sg_prompt_active) {
+        const int32_t prev_dec = pimpl->sg_last_decode_mode;
+        pimpl->sg_last_decode_mode = pimpl->sg_refresh_mode;
+        return tid_topo_changed || (prev_dec >= 0 && pimpl->sg_refresh_mode != prev_dec);
     }
     return tid_topo_changed || pimpl->sg_refresh_mode != prev;
 }

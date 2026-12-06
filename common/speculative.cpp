@@ -2773,9 +2773,10 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         uint32_t miss_streak    = 0;     // consecutive 0-accept verifications
         uint32_t hit_streak     = 0;     // consecutive >0-accept verifications
         uint32_t cooldown_steps = 0;     // 1-token decode steps before next cold probe
-        uint32_t cooldown_len   = 16;    // backs off 16 -> 32 -> 64 on repeated 0-accept probes
-        uint16_t cur_n_draft    = 1;     // cold-start at 1 to cut miss cost; ramps 1->3->5->6 on full accept
+        uint32_t cooldown_len   = 4;     // backs off 4 -> 8 -> 16 on repeated 0-accept probes
+        uint16_t cur_n_draft    = 3;
         uint16_t last_drafted   = 0;
+        uint8_t  last_tier      = 0;     // 1=suffix_long(>=6), 2=suffix_short(4..5), 3=ngram_cache
 
         common_ngram_cache ngram_cache_context;
         common_ngram_cache ngram_cache_dynamic;
@@ -2919,12 +2920,14 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                 }
             }
             if (best_l >= 4 && best_end + 1 < n_inp) {
-                const size_t copy_n = std::min<size_t>(n_draft, n_inp - (best_end + 1));
+                const size_t tier_cap = (best_l >= 6) ? (size_t) n_draft : std::min<size_t>(n_draft, (size_t) best_l);
+                const size_t copy_n = std::min<size_t>(tier_cap, n_inp - (best_end + 1));
                 for (size_t k = 0; k < copy_n; ++k) {
                     result.push_back(inp[best_end + 1 + k]);
                 }
                 sinfo.cooldown_steps = 0;
-                sinfo.last_drafted = (uint16_t) result.size();
+                sinfo.last_tier      = (best_l >= 6) ? 1 : 2;
+                sinfo.last_drafted   = (uint16_t) result.size();
                 return;
             }
         }
@@ -2932,6 +2935,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         if (sinfo.cooldown_steps > 0) {
             sinfo.cooldown_steps--;
             sinfo.last_drafted = 0;
+            sinfo.last_tier    = 0;
             return;
         }
 
@@ -2949,6 +2953,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             // delete first token in result (which is the id_last token)
             result.erase(result.begin());
         }
+        sinfo.last_tier    = result.empty() ? 0 : 3;
         sinfo.last_drafted = (uint16_t) result.size();
     }
 
@@ -2994,6 +2999,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                 sinfo.cooldown_len = std::max<uint32_t>(min_cd, sinfo.cooldown_len / 2);
             }
         } else {
+            // Decouple suffix-match misses from ngram-cache cooldown and cur_n_draft decay
+            if (sinfo.last_tier <= 2) {
+                sinfo.last_drafted = 0;
+                sinfo.last_tier    = 0;
+                return;
+            }
             sinfo.hit_streak = 0;
             sinfo.miss_streak++;
             sinfo.cur_n_draft = std::max<uint16_t>(fast_ngram ? 2 : 1, sinfo.cur_n_draft - 1);

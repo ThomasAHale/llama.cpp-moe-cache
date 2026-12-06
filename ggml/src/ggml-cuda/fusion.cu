@@ -2059,9 +2059,12 @@ static int ggml_cuda_match_multi_mmvq(const ggml_cgraph * cgraph, int i, bool ch
             ggml_get_src_scale(mk, 0) != nullptr || ggml_get_op_params_i32(mk, 1) != GGML_HINT_NONE) {
             break;
         }
-        if (check_runtime && (mk->ne[1] != n0->ne[1] || !ggml_cuda_should_fuse_mul_mat_vec_q(mk) ||
-            ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE)) {
-            break;
+        if (check_runtime) {
+            const int cc = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+            if (mk->ne[1] != n0->ne[1] || !ggml_cuda_should_use_mmvq(w->type, cc, mk->ne[1]) ||
+                ggml_backend_buffer_get_usage(w->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+                break;
+            }
         }
         if (i + count + 1 < cgraph->n_nodes && cgraph->nodes[i + count + 1]->op == GGML_OP_GLU) {
             const ggml_tensor * glu = cgraph->nodes[i + count + 1];

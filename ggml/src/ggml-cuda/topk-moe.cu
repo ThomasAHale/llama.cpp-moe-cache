@@ -763,7 +763,9 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     __shared__ float   s_wt_sel;
     __shared__ int32_t s_out_id[32];
     __shared__ float   s_out_wt[32];
+    __shared__ float   s_out_sel[32];
     __shared__ float   s_unc_wt[32];
+    __shared__ float   s_unc_sel[32];
 
     const int e0 = tid;
     const int e1 = tid + 128;
@@ -797,8 +799,8 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     if (__isnanf(v1)) { v1 = 0.0f; }
 
     if (cpy_dst != nullptr) {
-        const float o0 = cpy_dst[e0]; cpy_dst[e0] = (isfinite(o0) ? 0.90f * o0 : 0.0f) + 0.10f * v0;
-        const float o1 = cpy_dst[e1]; cpy_dst[e1] = (isfinite(o1) ? 0.90f * o1 : 0.0f) + 0.10f * v1;
+        const float o0 = cpy_dst[e0]; cpy_dst[e0] = (o0 > 0.0f && isfinite(o0)) ? (0.90f * o0 + 0.10f * v0) : v0;
+        const float o1 = cpy_dst[e1]; cpy_dst[e1] = (o1 > 0.0f && isfinite(o1)) ? (0.90f * o1 + 0.10f * v1) : v1;
     }
 
     const float b0 = has_bias ? bias[e0] : 0.0f;
@@ -838,16 +840,20 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
             sel_w = s_wt_sel;
         }
         if (tid == 0) {
-            s_out_id[k] = ge;
-            s_out_wt[k] = sel_w;
+            s_out_id[k]  = ge;
+            s_out_wt[k]  = sel_w;
+            s_out_sel[k] = gv;
             if (config.with_norm) { wt_sum += sel_w; }
         }
     }
     // Exact true top-k mass over uncached experts for missed-mass renorm & garbage-substitute pruning
+    // Uncached bias is encoded as (-1024.0f + exp_probs_b) in sync_route_bias so true selection score is v + (b + 1024.0f).
     if constexpr (has_bias) {
         if (config.missed_mass_alpha > 0.0f) {
-            float u0 = (b0 < -1e4f) ? v0 : -INFINITY;
-            float u1 = (b1 < -1e4f) ? v1 : -INFINITY;
+            const float u0_sel = (b0 < -512.0f) ? (v0 + (b0 + 1024.0f)) : -INFINITY;
+            const float u1_sel = (b1 < -512.0f) ? (v1 + (b1 + 1024.0f)) : -INFINITY;
+            float u0 = u0_sel;
+            float u1 = u1_sel;
             for (int k = 0; k < n_expert_used; ++k) {
                 const int buf = k & 1;
                 float mv = u0; int me = e0;
@@ -867,10 +873,13 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
                     const int   oe = s_idx[buf][w];
                     if (ov > gv || (ov == gv && oe < ge)) { gv = ov; ge = oe; }
                 }
-                if (e0 == ge)      { u0 = -INFINITY; }
-                else if (e1 == ge) { u1 = -INFINITY; }
+                if (e0 == ge)      { u0 = -INFINITY; s_wt_sel = v0; }
+                else if (e1 == ge) { u1 = -INFINITY; s_wt_sel = v1; }
+                __syncthreads();
+                const float uw = (gv > -1e30f) ? s_wt_sel : 0.0f;
                 if (tid == 0) {
-                    s_unc_wt[k] = (gv > 0.0f) ? gv : 0.0f;
+                    s_unc_sel[k] = gv;
+                    s_unc_wt[k]  = (uw > 0.0f) ? uw : 0.0f;
                 }
             }
         }
@@ -883,12 +892,20 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
                 int ci = 0, ui = 0;
                 float v_true_k = 0.0f;
                 for (int m = 0; m < n_expert_used; ++m) {
-                    const float cw = (ci < n_expert_used && s_out_id[ci] >= 0) ? s_out_wt[ci] : -1.0f;
-                    const float uw = (ui < n_expert_used) ? s_unc_wt[ui] : -1.0f;
-                    if (cw >= uw) {
-                        if (cw > 0.0f) { m_true += cw; v_true_k = cw; ++ci; }
+                    const float cs = (ci < n_expert_used && s_out_id[ci] >= 0) ? s_out_sel[ci] : -1e30f;
+                    const float us = (ui < n_expert_used) ? s_unc_sel[ui] : -1e30f;
+                    if (cs >= us) {
+                        if (ci < n_expert_used && s_out_id[ci] >= 0) {
+                            const float cw = s_out_wt[ci];
+                            if (cw > 0.0f) { m_true += cw; v_true_k = cw; }
+                            ++ci;
+                        }
                     } else {
-                        if (uw > 0.0f) { m_true += uw; v_true_k = uw; ++ui; }
+                        if (ui < n_expert_used && s_unc_sel[ui] > -1e30f) {
+                            const float uw = s_unc_wt[ui];
+                            if (uw > 0.0f) { m_true += uw; v_true_k = uw; }
+                            ++ui;
+                        }
                     }
                 }
                 if (config.tau_sub > 0.0f) {

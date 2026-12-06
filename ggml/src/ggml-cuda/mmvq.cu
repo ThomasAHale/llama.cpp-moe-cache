@@ -411,16 +411,6 @@ bool ggml_cuda_should_use_mmvq(enum ggml_type type, int cc, int64_t ne11) {
                 return ne11 <= MMVQ_MAX_BATCH_SIZE;
         }
     }
-    if (GGML_CUDA_CC_IS_RDNA4(cc)) {
-        switch (type) {
-            case GGML_TYPE_Q2_K:
-            case GGML_TYPE_Q3_K:
-            case GGML_TYPE_Q4_K:
-                return ne11 <= 4;
-            default:
-                return ne11 <= MMVQ_MAX_BATCH_SIZE;
-        }
-    }
     if (GGML_CUDA_CC_IS_RDNA3_5(cc)) {
         switch (type) { // tuned on Radeon 8060S (gfx1151)
             case GGML_TYPE_Q8_0:

@@ -68,7 +68,9 @@ constexpr int draft_min_sample_size_strict[LLAMA_NGRAM_MAX] = {999,  3,  2,  1};
 constexpr int     draft_min_percent_strict[LLAMA_NGRAM_MAX] = { 95, 80, 66, 95};
 
 // Helper function that tries to draft a token from only the static ngram cache:
-static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram ngram_static) {
+static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram ngram_static,
+        int min_sample = draft_min_sample_size_lax[LLAMA_NGRAM_STATIC-1],
+        int min_percent = draft_min_percent_lax[LLAMA_NGRAM_STATIC-1]) {
     common_ngram_cache::iterator part_static_it = nc_static.find(ngram_static);
     if (part_static_it == nc_static.end()) {
         return LLAMA_TOKEN_NULL;
@@ -90,10 +92,10 @@ static llama_token try_draft(common_ngram_cache & nc_static, const common_ngram 
         sum_count_static += count_static;
     }
 
-    if (sum_count_static < draft_min_sample_size_lax[LLAMA_NGRAM_STATIC-1]) {
+    if (sum_count_static < min_sample) {
         return LLAMA_TOKEN_NULL;
     }
-    if (100*max_count_static < draft_min_percent_lax[LLAMA_NGRAM_STATIC-1]*sum_count_static) {
+    if (100*max_count_static < min_percent*sum_count_static) {
         return LLAMA_TOKEN_NULL;
     }
     return max_token;
@@ -173,10 +175,12 @@ void common_ngram_cache_draft(
 
         // cd = context + dynamic
         // On chained draft positions (draft.size() > 1), require >= 3-gram precision so weak 2-grams don't extend chains
+        const int avail_toks = inp_size + (int) draft.size() - 1;
         const int eff_min = (draft.size() > 1) ? std::max(ngram_min, 3) : ngram_min;
+        const int eff_max = std::min(ngram_max, avail_toks);
         std::vector<common_ngram> ngrams_cd;
-        for (int ngram_size_cd = eff_min; ngram_size_cd <= ngram_max; ++ngram_size_cd) {
-            const int ngram_start_cd = inp_size-ngram_size_cd + draft.size()-1;
+        for (int ngram_size_cd = eff_min; ngram_size_cd <= eff_max; ++ngram_size_cd) {
+            const int ngram_start_cd = avail_toks - ngram_size_cd;
             common_ngram ngram_cd;
             for (int j = ngram_start_cd; j < ngram_start_cd + ngram_size_cd; ++j) {
                 ngram_cd.tokens[j-ngram_start_cd] = get_token(inp, draft, j);
@@ -190,21 +194,23 @@ void common_ngram_cache_draft(
         const int * min_sz_dyn  = hp_ngram ? draft_min_sample_size_hp : draft_min_sample_size_strict;
         const int * min_pct_dyn = hp_ngram ? draft_min_percent_hp     : draft_min_percent_strict;
         const int thresh_off = eff_min - ngram_min;
-        if (drafted_token == LLAMA_TOKEN_NULL) {
+        if (drafted_token == LLAMA_TOKEN_NULL && !ngrams_cd.empty()) {
             drafted_token = try_draft(nc_context, ngrams_cd, part_static, min_sz_lax + thresh_off, min_pct_lax + thresh_off);
         }
-        if (drafted_token == LLAMA_TOKEN_NULL) {
+        if (drafted_token == LLAMA_TOKEN_NULL && !ngrams_cd.empty()) {
             drafted_token = try_draft(nc_dynamic, ngrams_cd, part_static, min_sz_dyn + thresh_off, min_pct_dyn + thresh_off);
         }
         if (drafted_token == LLAMA_TOKEN_NULL && !nc_static.empty()) {
-            // 3-gram-only static match (no noisy 2-gram static fallback)
-            if (inp_size + (int) draft.size() - 1 >= 3) {
-                const int ngram_start_3 = inp_size - 3 + (int) draft.size() - 1;
-                common_ngram ngram_static_3;
-                for (int j = ngram_start_3; j < ngram_start_3 + 3; ++j) {
-                    ngram_static_3.tokens[j - ngram_start_3] = get_token(inp, draft, j);
+            // 4-gram -> 3-gram static match (supports chained continuations without noisy 2-gram fallback)
+            for (int k = std::min(LLAMA_NGRAM_MAX, avail_toks); k >= 3 && drafted_token == LLAMA_TOKEN_NULL; --k) {
+                const int min_sz  = (k == 4) ? 2 : 3;
+                const int min_pct = (k == 4) ? (draft.size() > 1 ? 70 : 65) : (draft.size() > 1 ? 80 : 75);
+                const int start = avail_toks - k;
+                common_ngram ng;
+                for (int j = 0; j < k; ++j) {
+                    ng.tokens[j] = get_token(inp, draft, start + j);
                 }
-                drafted_token = try_draft(nc_static, ngram_static_3);
+                drafted_token = try_draft(nc_static, ng, min_sz, min_pct);
             }
         }
 
