@@ -841,6 +841,48 @@ void ggml_cuda_op_rms_norm_scale_fused(ggml_backend_cuda_context & ctx, ggml_ten
     rms_norm_f32_cuda<true>(src0, dst_d, ne00, ne01, ne02, ne03, s01, s02, s03, eps, stream, scale);
 }
 
+template <int block_size>
+static __global__ void rms_norm_mul_q8_1_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ w,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q8_1_dst,
+        const int                  ncols,
+        const int                  mul_nrows,
+        const float                eps) {
+    const int row    = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const int ncols4 = ncols >> 2;
+    const int w_row  = (mul_nrows > 1) ? (row % mul_nrows) : 0;
+
+    const float4 * x4 = (const float4 *) (x   + (int64_t) row   * ncols);
+    const float4 * w4 = (const float4 *) (w   + (int64_t) w_row * ncols);
+    float4       * d4 = (float4 *)       (dst + (int64_t) row   * ncols);
+
+    const bool single_pass = (ncols4 <= block_size);
+    float4 x_reg = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float tmp = 0.0f;
+    for (int i = tid; i < ncols4; i += block_size) {
+        const float4 xv = x4[i];
+        if (single_pass) {
+            x_reg = xv;
+        }
+        tmp += xv.x*xv.x + xv.y*xv.y + xv.z*xv.z + xv.w*xv.w;
+    }
+    extern __shared__ float s_sum[];
+    tmp = block_reduce<block_reduce_method::SUM, block_size>(tmp, s_sum);
+    const float scale = rsqrtf(tmp / ncols + eps);
+
+    block_q8_1 * q8_row = q8_1_dst + (int64_t) row * (ncols / QK8_1);
+    for (int i = tid; i < ncols4; i += block_size) {
+        const float4 xv = single_pass ? x_reg : x4[i];
+        const float4 wv = w4[i];
+        const float4 nv = make_float4(scale * xv.x * wv.x, scale * xv.y * wv.y, scale * xv.z * wv.z, scale * xv.w * wv.w);
+        d4[i] = nv;
+        store_q8_1_float4(q8_row, i, nv);
+    }
+}
+
 void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * mul_tensor) {
     const ggml_tensor * rms_norm_src = (ggml_tensor *) dst->src[0];
     float eps = 0.0f;
@@ -886,6 +928,57 @@ void ggml_cuda_op_rms_norm_fused(ggml_backend_cuda_context & ctx, ggml_tensor * 
     const int mul_nrows     = mul_src->ne[1];
     const int mul_nchannels = mul_src->ne[2];
     const int mul_nsamples  = mul_src->ne[3];
+
+    const int64_t total_rows = ne01 * ne02 * ne03;
+    if (rms_norm_src->type == GGML_TYPE_F32 && mul_src->type == GGML_TYPE_F32 && mul_tensor->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(rms_norm_src) && ggml_is_contiguous(mul_src) && ggml_is_contiguous(mul_tensor) &&
+        ne00 >= 256 && (ne00 % QK8_1 == 0) && (ne00 % MATRIX_ROW_PADDING == 0) && (ne00 % 4 == 0) &&
+        mul_ncols == ne00 && mul_nchannels == 1 && mul_nsamples == 1 &&
+        (mul_nrows == 1 || (mul_nrows == ne01 && ne02 == 1 && ne03 == 1)) &&
+        total_rows >= 1 && total_rows <= 8) {
+        const int64_t total_ne = ne00 * total_rows;
+        const size_t q8_nbytes = (size_t) (total_ne / QK8_1) * sizeof(block_q8_1);
+        const int q8_slot = ctx.pick_q8_1_cache_slot(mul_tensor->data);
+        block_q8_1 * q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, stream, q8_slot);
+        if (q8_1_d != nullptr) {
+            const float * x_d = (const float *) rms_norm_src->data;
+            const float * w_d = (const float *) mul_src->data;
+            float       * d_d = (float *)       mul_tensor->data;
+            if (ne00 <= 1024) {
+                constexpr int bs = 256;
+                const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+                rms_norm_mul_q8_1_f32<bs><<<(unsigned int) total_rows, bs, shmem, stream>>>(
+                    x_d, w_d, d_d, q8_1_d, (int) ne00, mul_nrows, eps);
+            } else if (ne00 <= 2048) {
+                constexpr int bs = 512;
+                const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+                rms_norm_mul_q8_1_f32<bs><<<(unsigned int) total_rows, bs, shmem, stream>>>(
+                    x_d, w_d, d_d, q8_1_d, (int) ne00, mul_nrows, eps);
+            } else {
+                constexpr int bs = 1024;
+                const size_t shmem = (bs / WARP_SIZE) * sizeof(float);
+                rms_norm_mul_q8_1_f32<bs><<<(unsigned int) total_rows, bs, shmem, stream>>>(
+                    x_d, w_d, d_d, q8_1_d, (int) ne00, mul_nrows, eps);
+            }
+            auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+            cache.src_data        = mul_tensor->data;
+            cache.src_nbytes      = ggml_nbytes(mul_tensor);
+            cache.src_type        = mul_tensor->type;
+            cache.ne10            = mul_tensor->ne[0];
+            cache.ne11            = mul_tensor->ne[1];
+            cache.ne12            = mul_tensor->ne[2];
+            cache.ne13            = mul_tensor->ne[3];
+            cache.s11             = mul_tensor->nb[1] / sizeof(float);
+            cache.s12             = mul_tensor->nb[2] / sizeof(float);
+            cache.s13             = mul_tensor->nb[3] / sizeof(float);
+            cache.ne10_padded     = mul_tensor->ne[0];
+            cache.flat_ne         = total_ne;
+            cache.valid           = true;
+            cache.populated_in_op = true;
+            ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+            return;
+        }
+    }
 
     rms_norm_launch_typed(mul_tensor, [&](auto * dst_d) {
         rms_norm_mul_f32_cuda(rms_norm_src, mul_src, nullptr, dst_d,
