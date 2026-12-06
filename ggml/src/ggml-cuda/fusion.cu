@@ -222,7 +222,7 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
                                ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K) && shared_weight->type == GGML_TYPE_Q4_K) ||
                                ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K) &&
                                 shared_weight->type == GGML_TYPE_Q6_K) ||
-                               ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K) &&
+                               ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K || weight->type == GGML_TYPE_MXFP4) &&
                                 shared_weight->type == GGML_TYPE_Q8_0);
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
@@ -2557,7 +2557,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
              ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
              ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
-             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) &&
+             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K || rw->type == GGML_TYPE_MXFP4) && sw->type == GGML_TYPE_Q8_0)) &&
             sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
             ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
             sx->type == rx->type && sx->ne[0] == rx->ne[0] && sx->ne[1] == node->ne[2] && sx->ne[2] == 1 && sx->ne[3] == 1 &&
@@ -4028,7 +4028,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
-                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) {
+                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K || rw->type == GGML_TYPE_MXFP4) && sw->type == GGML_TYPE_Q8_0)) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
                 }
