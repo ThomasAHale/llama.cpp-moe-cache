@@ -859,7 +859,7 @@ void ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx,
     ggml_backend_cuda_context::dsv4_hc_sync_slot * sync_buf = use_split ? ctx.ensure_dsv4_hc_sync(ctx.stream()) : nullptr;
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int n_splits = (sync_buf != nullptr)
-        ? std::min({ 32, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) })
+        ? std::min({ 64, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) })
         : 0;
 
     auto dispatch = [&](auto has_comb_t, auto gated_t, auto has_mul_t, auto emit_q8_t) {
@@ -1288,7 +1288,7 @@ void ggml_cuda_op_dsv4_ffn_mega_epilogue(ggml_backend_cuda_context & ctx,
     ggml_backend_cuda_context::dsv4_hc_sync_slot * sync_buf = use_split ? ctx.ensure_dsv4_hc_sync(ctx.stream()) : nullptr;
     const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
     const int n_splits = (sync_buf != nullptr)
-        ? std::min({ 32, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) }) : 0;
+        ? std::min({ 64, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) }) : 0;
 
     auto dispatch = [&](auto has_comb_t, auto gated_t, auto has_mul_t, auto emit_q8_t) {
         constexpr bool HC = decltype(has_comb_t)::value;
@@ -1669,7 +1669,7 @@ void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
 
     if (sync_buf != nullptr) {
         const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
-        const int n_splits = std::min({ 32, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) });
+        const int n_splits = std::min({ 64, (int) (n_embd / QK8_1), std::max(1, nsm / (int) n_tokens) });
         const dim3 grid((unsigned int) n_splits, (unsigned int) n_tokens, 1);
         const dim3 block(32, 1, 1);
         const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());

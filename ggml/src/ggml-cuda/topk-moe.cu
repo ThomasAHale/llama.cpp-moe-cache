@@ -595,10 +595,10 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
     // Exact true top-k mass over uncached experts for missed-mass renorm & garbage-substitute pruning
     if constexpr (has_bias) {
         if (config.missed_mass_alpha > 0.0f) {
-            float u0 = (b0 < 0.0f) ? v0 : -INFINITY;
-            float u1 = (b1 < 0.0f) ? v1 : -INFINITY;
-            float u2 = (b2 < 0.0f) ? v2 : -INFINITY;
-            float u3 = (b3 < 0.0f) ? v3 : -INFINITY;
+            float u0 = (b0 < -1e4f) ? v0 : -INFINITY;
+            float u1 = (b1 < -1e4f) ? v1 : -INFINITY;
+            float u2 = (b2 < -1e4f) ? v2 : -INFINITY;
+            float u3 = (b3 < -1e4f) ? v3 : -INFINITY;
             for (int k = 0; k < n_expert_used; ++k) {
                 const int buf = k & 1;
                 float mv = u0; int me = e0;
@@ -763,6 +763,7 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     __shared__ float   s_wt_sel;
     __shared__ int32_t s_out_id[32];
     __shared__ float   s_out_wt[32];
+    __shared__ float   s_unc_wt[32];
 
     const int e0 = tid;
     const int e1 = tid + 128;
@@ -800,8 +801,10 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
         const float o1 = cpy_dst[e1]; cpy_dst[e1] = (isfinite(o1) ? 0.90f * o1 : 0.0f) + 0.10f * v1;
     }
 
-    float s0 = has_bias ? (v0 + bias[e0]) : v0;
-    float s1 = has_bias ? (v1 + bias[e1]) : v1;
+    const float b0 = has_bias ? bias[e0] : 0.0f;
+    const float b1 = has_bias ? bias[e1] : 0.0f;
+    float s0 = has_bias ? (v0 + b0) : v0;
+    float s1 = has_bias ? (v1 + b1) : v1;
     if (__isnanf(s0)) { s0 = -FLT_MAX; }
     if (__isnanf(s1)) { s1 = -FLT_MAX; }
 
@@ -840,8 +843,72 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
             if (config.with_norm) { wt_sum += sel_w; }
         }
     }
+    // Exact true top-k mass over uncached experts for missed-mass renorm & garbage-substitute pruning
+    if constexpr (has_bias) {
+        if (config.missed_mass_alpha > 0.0f) {
+            float u0 = (b0 < -1e4f) ? v0 : -INFINITY;
+            float u1 = (b1 < -1e4f) ? v1 : -INFINITY;
+            for (int k = 0; k < n_expert_used; ++k) {
+                const int buf = k & 1;
+                float mv = u0; int me = e0;
+                if (u1 > mv) { mv = u1; me = e1; }
+#pragma unroll
+                for (int mask = 16; mask > 0; mask >>= 1) {
+                    const float ov = ggml_cuda_shfl_xor(mv, mask, 32);
+                    const int   oe = ggml_cuda_shfl_xor(me, mask, 32);
+                    if (ov > mv || (ov == mv && oe < me)) { mv = ov; me = oe; }
+                }
+                if (lane == 0) { s_val[buf][warp] = mv; s_idx[buf][warp] = me; }
+                __syncthreads();
+                float gv = s_val[buf][0]; int ge = s_idx[buf][0];
+#pragma unroll
+                for (int w = 1; w < 4; ++w) {
+                    const float ov = s_val[buf][w];
+                    const int   oe = s_idx[buf][w];
+                    if (ov > gv || (ov == gv && oe < ge)) { gv = ov; ge = oe; }
+                }
+                if (e0 == ge)      { u0 = -INFINITY; }
+                else if (e1 == ge) { u1 = -INFINITY; }
+                if (tid == 0) {
+                    s_unc_wt[k] = (gv > 0.0f) ? gv : 0.0f;
+                }
+            }
+        }
+    }
     __shared__ float s_inv_norm;
     if (tid == 0) {
+        float m_true = 0.0f;
+        if constexpr (has_bias) {
+            if (config.missed_mass_alpha > 0.0f) {
+                int ci = 0, ui = 0;
+                float v_true_k = 0.0f;
+                for (int m = 0; m < n_expert_used; ++m) {
+                    const float cw = (ci < n_expert_used && s_out_id[ci] >= 0) ? s_out_wt[ci] : -1.0f;
+                    const float uw = (ui < n_expert_used) ? s_unc_wt[ui] : -1.0f;
+                    if (cw >= uw) {
+                        if (cw > 0.0f) { m_true += cw; v_true_k = cw; ++ci; }
+                    } else {
+                        if (uw > 0.0f) { m_true += uw; v_true_k = uw; ++ui; }
+                    }
+                }
+                if (config.tau_sub > 0.0f) {
+                    const int n_true_hits = ci;
+                    const int sub_k_min = (config.k_min > 2) ? config.k_min : 2;
+                    float kept = 0.0f;
+                    for (int k = 0; k < n_expert_used; ++k) {
+                        if (s_out_id[k] < 0) { continue; }
+                        if (k >= n_true_hits && k >= sub_k_min && s_out_wt[k] < config.tau_sub * v_true_k) {
+                            s_out_id[k] = -1;
+                            s_out_wt[k] = 0.0f;
+                        } else {
+                            kept += s_out_wt[k];
+                        }
+                    }
+                    if (config.with_norm) { wt_sum = kept; }
+                }
+            }
+        }
+        const float pre_prune_wt = wt_sum;
         if (config.tau_mass_rel > 0.0f || config.tau_conf > 0.0f) {
             const float topk_total = wt_sum;
             const int k_floor = config.k_min > 0 ? config.k_min : 1;
@@ -850,23 +917,34 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
                 float kept = 0.0f;
                 int n_keep = 0;
                 for (int k = 0; k < n_expert_used; ++k) {
+                    if (s_out_id[k] < 0) { continue; }
                     kept += s_out_wt[k];
-                    n_keep = k + 1;
+                    ++n_keep;
                     if (n_keep >= k_floor && kept >= config.tau_mass_rel * topk_total) {
+                        for (int j = k + 1; j < n_expert_used; ++j) {
+                            s_out_id[j] = -1;
+                            s_out_wt[j] = 0.0f;
+                        }
                         break;
                     }
-                }
-                for (int k = n_keep; k < n_expert_used; ++k) {
-                    s_out_id[k] = -1;
-                    s_out_wt[k] = 0.0f;
                 }
                 if (config.with_norm) { wt_sum = kept; }
             }
         }
         float inv_norm = scale_val;
         if (config.with_norm) {
-            const float denom = (config.norm_bias != 0.0f) ? (wt_sum + config.norm_bias) : fmaxf(wt_sum, clamp_val);
-            inv_norm = (denom != 0.0f) ? (scale_val / denom) : 0.0f;
+            float denom;
+            if constexpr (has_bias) {
+                if (config.missed_mass_alpha > 0.0f && m_true > 0.0f) {
+                    const float eff_m = (pre_prune_wt > 0.0f) ? (m_true * (wt_sum / pre_prune_wt)) : m_true;
+                    denom = fmaxf((1.0f - config.missed_mass_alpha) * wt_sum + config.missed_mass_alpha * eff_m, 6.103515625e-5f) + config.norm_bias;
+                } else {
+                    denom = (config.norm_bias != 0.0f) ? (wt_sum + config.norm_bias) : fmaxf(wt_sum, clamp_val);
+                }
+            } else {
+                denom = (config.norm_bias != 0.0f) ? (wt_sum + config.norm_bias) : fmaxf(wt_sum, clamp_val);
+            }
+            inv_norm = (wt_sum > 0.0f && denom > 0.0f) ? (scale_val / denom) : 0.0f;
         }
         s_inv_norm = inv_norm;
     }

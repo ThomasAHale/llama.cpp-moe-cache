@@ -48,7 +48,8 @@ struct common_ngram_hash_function {
     size_t operator()(const common_ngram & ngram) const {
         size_t hash = common_token_hash_function{}(ngram.tokens[0]);
         for (int i = 1; i < LLAMA_NGRAM_MAX; ++i) {
-            hash ^= common_token_hash_function{}(ngram.tokens[i]);
+            const size_t h = common_token_hash_function{}(ngram.tokens[i]);
+            hash ^= h + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
         }
         return hash;
     }

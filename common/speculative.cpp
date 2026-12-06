@@ -2859,12 +2859,12 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         }
         static const bool fast_ngram = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_FAST"); return v && atoi(v) != 0; }();
         sinfo.cache_size     = 0;
-        sinfo.ema_acc        = fast_ngram ? 1.0f : 0.25f;
+        sinfo.ema_acc        = fast_ngram ? 1.0f : 0.50f;
         sinfo.miss_streak    = 0;
         sinfo.hit_streak     = 0;
         sinfo.cooldown_steps = 0;
-        sinfo.cooldown_len   = fast_ngram ? 2 : 16;
-        sinfo.cur_n_draft    = std::min<uint16_t>(fast_ngram ? 4 : 1, n_draft);
+        sinfo.cooldown_len   = fast_ngram ? 2 : 4;
+        sinfo.cur_n_draft    = std::min<uint16_t>(fast_ngram ? 4 : 3, n_draft);
         sinfo.last_drafted   = 0;
         sinfo.ngram_cache_context.clear();
     }
@@ -2891,6 +2891,42 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
                     LLAMA_NGRAM_MIN, LLAMA_NGRAM_MAX,
                     inp, inp.size() - sinfo.cache_size, false);
             sinfo.cache_size = inp.size();
+        }
+
+        // Fast recency-first longest-suffix match (L in [8..4]): bypasses cooldown and cold-start cap
+        if (inp.size() >= 6 && n_draft > 0) {
+            const size_t n_inp = inp.size();
+            const size_t scan_lo = n_inp > 4096 ? n_inp - 4096 : 0;
+            const int max_l = (int) std::min<size_t>(8, n_inp - 2);
+            const llama_token last_tok = inp[n_inp - 1];
+            const llama_token prev_tok = inp[n_inp - 2];
+            int best_l = 0;
+            size_t best_end = 0;
+            for (size_t end = n_inp - 1; end-- > scan_lo + 3; ) {
+                if (inp[end] != last_tok || inp[end - 1] != prev_tok) {
+                    continue;
+                }
+                int l = 2;
+                while (l < max_l && end >= (size_t) l && inp[end - l] == inp[n_inp - 1 - l]) {
+                    ++l;
+                }
+                if (l >= 4 && l > best_l) {
+                    best_l = l;
+                    best_end = end;
+                    if (best_l == max_l) {
+                        break;
+                    }
+                }
+            }
+            if (best_l >= 4 && best_end + 1 < n_inp) {
+                const size_t copy_n = std::min<size_t>(n_draft, n_inp - (best_end + 1));
+                for (size_t k = 0; k < copy_n; ++k) {
+                    result.push_back(inp[best_end + 1 + k]);
+                }
+                sinfo.cooldown_steps = 0;
+                sinfo.last_drafted = (uint16_t) result.size();
+                return;
+            }
         }
 
         if (sinfo.cooldown_steps > 0) {

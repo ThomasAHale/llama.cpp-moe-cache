@@ -1210,7 +1210,7 @@ struct llama_moe_cache::impl {
     }();
     const int64_t sg_prompt_min = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_PROMPT_MIN");
-        return v && *v ? (int64_t) std::max(8, atoi(v)) : (int64_t) 128;
+        return v && *v ? (int64_t) std::max(0, atoi(v)) : (int64_t) 128;
     }();
     const bool sg_fast_sync = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_FAST_SYNC");
@@ -4684,8 +4684,9 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
     bool first_decode = false;
     if (n_tokens > 1 && (n_tokens > pimpl->supergraph_max_tok || n_outputs < n_tokens)) {
         if (!pimpl->sg_prompt_active) {
-            wait_stage();
-            pimpl->commit_sg_h2d();
+            if (!pimpl->sg_stage_done || pimpl->sg_stage_done->load(std::memory_order_acquire)) {
+                pimpl->commit_sg_h2d();
+            }
             pimpl->sg_d2h_mode      = 0;
             pimpl->sg_prompt_active = true;
             pimpl->sg_prompt_staged = false;
@@ -4708,8 +4709,8 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
         pimpl->sg_sync_stage     = 0;
         pimpl->sg_last_full_step = 0;
         pimpl->sg_last_edge_step = 0;
-        pimpl->sg_refresh_mode   = ((pimpl->sg_prompt && n_tokens > pimpl->sg_prompt_min) || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
-        if (!(pimpl->sg_prompt && n_tokens > pimpl->sg_prompt_min) || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
+        pimpl->sg_refresh_mode   = ((pimpl->sg_prompt && n_tokens >= pimpl->sg_prompt_min) || n_tokens > pimpl->supergraph_max_tok) ? 0 : 3;
+        if (!(pimpl->sg_prompt && n_tokens >= pimpl->sg_prompt_min) || !pimpl->sg_async_refresh || pimpl->sg_prompt_staged ||
                 pimpl->sg_d2h_mode != 3 || (n_outputs == 0 && pimpl->sg_prompt_chunks < 2)) {
             return tid_topo_changed || pimpl->sg_refresh_mode != prev;
         }
@@ -4725,7 +4726,7 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
             pimpl->sg_last_edge_step = step;
         }
         bool do_sync_full = false;
-        if (!pimpl->sg_fast_sync && pimpl->sg_refresh_n > 0 && n_tokens == 1) {
+        if (!pimpl->sg_fast_sync && pimpl->sg_sync_full && !pimpl->sg_prompt && pimpl->sg_refresh_n > 0 && n_tokens == 1) {
             if (pimpl->sg_sync_stage == 0) {
                 do_sync_full = true;
                 pimpl->sg_sync_stage = (step >= pimpl->sg_refresh_first) ? 2 : 1;
@@ -4744,9 +4745,6 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
             return tid_topo_changed || pimpl->sg_refresh_mode != prev;
         }
         pimpl->sg_refresh_mode = 0;
-        if (first_decode && pimpl->sg_prompt_staged && pimpl->sg_stage_done) {
-            wait_stage(); // 0 ms when overlapped with prefill chunks
-        }
     } else {
         first_decode = (pimpl->sg_decode_step == 0);
         pimpl->sg_decode_step += n_tokens;
@@ -4765,7 +4763,10 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
         const bool stage_now = (pimpl->sg_d2h_mode != 0 && !pimpl->sg_stage_done);
         if (stage_now && (pimpl->sg_d2h_mode == 4 || pimpl->sg_prompt_active || (first_decode && pimpl->sg_d2h_mode == 3))) {
             const bool prompt_only_commit = (pimpl->sg_d2h_mode == 3 && first_decode);
-            const int32_t mode = prompt_only_commit ? 4 : pimpl->sg_d2h_mode;
+            const int32_t mode = (prompt_only_commit && pimpl->sg_fast_sync) ? 4 : pimpl->sg_d2h_mode;
+            if (prompt_only_commit && pimpl->sg_sync_stage < 2) {
+                pimpl->sg_sync_stage = 2;
+            }
             pimpl->sg_d2h_mode = 0;
             const int32_t n_layers = (int32_t) pimpl->layers.size();
             const int32_t k_top = pimpl->n_expert_used;
@@ -5289,8 +5290,8 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         pimpl->groups[pimpl->layers[il].ig].tid_preresolved_active &&
         pimpl->layers[il].slot_map_dev != nullptr;
     const bool sg_direct = tid_direct || (sg_layer_ready &&
-        selected_experts->ne[1] > 0 && (full_res_il || selected_experts->ne[1] <= pimpl->supergraph_max_tok) &&
-        (full_res_il || selected_experts->ne[1] <= pimpl->supergraph_max_tok || (pimpl->sg_prompt && selected_experts->ne[1] > pimpl->sg_prompt_min)) &&
+        selected_experts->ne[1] > 0 &&
+        (full_res_il || selected_experts->ne[1] <= pimpl->supergraph_max_tok || (pimpl->sg_prompt && selected_experts->ne[1] >= pimpl->sg_prompt_min)) &&
         (full_res_il || pimpl->draft_mode || pimpl->is_supergraph_layer(il)));
     ggml_tensor * cpu_map  = (!sg_direct && cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = sg_direct ? pimpl->layers[il].slot_map_dev :

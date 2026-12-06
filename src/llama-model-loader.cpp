@@ -1604,7 +1604,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
 
-    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q4_k|q3_k|q2_k, model-agnostic)
+    // Online shared-expert down-quantization (LLAMA_SHEXP_QUANT=q4_k|q3_k|q2_k, LLAMA_SHEXP_QUANT_LAYERS=lo,hi, model-agnostic)
     static const ggml_type shexp_quant = [] {
         const char * v = getenv("LLAMA_SHEXP_QUANT");
         if (v && (strcmp(v, "q2_k") == 0 || strcmp(v, "Q2_K") == 0)) { return GGML_TYPE_Q2_K; }
@@ -1612,7 +1612,15 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         if (v && (strcmp(v, "q4_k") == 0 || strcmp(v, "Q4_K") == 0)) { return GGML_TYPE_Q4_K; }
         return GGML_TYPE_COUNT;
     }();
-    if (shexp_quant != GGML_TYPE_COUNT && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+    static const int shexp_q_lo = [] { const char * v = getenv("LLAMA_SHEXP_QUANT_LAYERS"); return v && *v ? atoi(v) : 0; }();
+    static const int shexp_q_hi = [] {
+        const char * v = getenv("LLAMA_SHEXP_QUANT_LAYERS");
+        if (!v || !*v) { return INT_MAX; }
+        const char * c = strchr(v, ',');
+        return c ? atoi(c + 1) : INT_MAX;
+    }();
+    if (shexp_quant != GGML_TYPE_COUNT && tn.bid >= shexp_q_lo && tn.bid <= shexp_q_hi &&
+            tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_FFN_DOWN_SHEXP || tn.tensor == LLM_TENSOR_FFN_GATE_SHEXP || tn.tensor == LLM_TENSOR_FFN_UP_SHEXP) &&
             (t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0 ||
              ((shexp_quant == GGML_TYPE_Q3_K || shexp_quant == GGML_TYPE_Q2_K) && t_meta.type == GGML_TYPE_Q4_K)) &&
@@ -1621,6 +1629,21 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         t_meta.type  = shexp_quant;
         t_meta.nb[0] = ggml_type_size(shexp_quant);
         t_meta.nb[1] = ggml_row_size(shexp_quant, t_meta.ne[0]);
+        t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
+        t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
+    }
+
+    // Online F32 -> Q8_0 quantization of Hyper-Connection projection weights (LLAMA_HC_QUANT_Q8=1, model-agnostic)
+    static const bool hc_quant_q8 = [] {
+        const char * v = getenv("LLAMA_HC_QUANT_Q8");
+        return v && atoi(v) != 0;
+    }();
+    if (hc_quant_q8 && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
+            (tn.tensor == LLM_TENSOR_HC_ATTN_FN || tn.tensor == LLM_TENSOR_HC_FFN_FN) &&
+            t_meta.type == GGML_TYPE_F32 && (t_meta.ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0)) {
+        t_meta.type  = GGML_TYPE_Q8_0;
+        t_meta.nb[0] = ggml_type_size(GGML_TYPE_Q8_0);
+        t_meta.nb[1] = ggml_row_size(GGML_TYPE_Q8_0, t_meta.ne[0]);
         t_meta.nb[2] = t_meta.nb[1] * t_meta.ne[1];
         t_meta.nb[3] = t_meta.nb[2] * t_meta.ne[2];
     }
