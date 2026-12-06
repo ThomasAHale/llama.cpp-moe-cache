@@ -244,6 +244,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         std::string tgt_u_open, dft_u_open;
         std::string tgt_s_open, dft_s_open;
         std::string tgt_s2u,    dft_s2u;
+        std::string dft_think_close; // auto-probed from d_u2a_no vs d_u2a_th
         std::vector<std::pair<std::string, std::string>> rules; // sorted longest-tgt-first
         bool valid = false;
     } chat_map;
@@ -368,10 +369,38 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     const std::string t_u2a_th = t_th.substr(pt_th + U1.size());
                     const std::string d_u2a_no = d_no.substr(pd_no + U1.size());
                     const std::string d_u2a_th = d_th.substr(pd_th + U1.size());
-                    const std::string t_base   = lcp_str(t_u2a_no, t_u2a_th);
-                    const std::string d_base   = lcp_str(d_u2a_no, d_u2a_th);
+                    std::string t_base = lcp_str(t_u2a_no, t_u2a_th);
+                    std::string d_base = lcp_str(d_u2a_no, d_u2a_th);
+                    auto trim_open_tag = [](std::string & s) {
+                        const size_t lt = s.rfind('<');
+                        const size_t gt = s.rfind('>');
+                        if (lt != std::string::npos && (gt == std::string::npos || lt > gt)) {
+                            s.resize(lt);
+                        }
+                    };
+                    trim_open_tag(t_base);
+                    trim_open_tag(d_base);
+                    // if target emits an open thinking tag in t_u2a_th while draft omits it in d_u2a_th
+                    // and instead suppresses thinking in d_u2a_no with "<open>...<close>", carry draft's
+                    // open tag into d_u2a_th and record draft's close tag (100% auto-probed).
+                    std::string d_u2a_th_eff = d_u2a_th;
+                    if (t_u2a_th != t_u2a_no && d_u2a_no.size() > d_u2a_th.size() &&
+                        d_u2a_no.rfind(d_u2a_th, 0) == 0) {
+                        const std::string d_supp = d_u2a_no.substr(d_u2a_th.size());
+                        const size_t gt = d_supp.find('>');
+                        if (!d_supp.empty() && d_supp[0] == '<' && gt != std::string::npos) {
+                            size_t end = gt + 1;
+                            if (end < d_supp.size() && d_supp[end] == '\n') { ++end; }
+                            d_u2a_th_eff += d_supp.substr(0, end);
+                            const size_t lt2 = d_supp.find('<', end);
+                            const size_t gt2 = (lt2 != std::string::npos) ? d_supp.find('>', lt2) : std::string::npos;
+                            if (lt2 != std::string::npos && gt2 != std::string::npos) {
+                                chat_map.dft_think_close = d_supp.substr(lt2, gt2 - lt2 + 1);
+                            }
+                        }
+                    }
                     if (t_u2a_no != t_base) { add_rule(t_u2a_no, d_u2a_no); }
-                    if (t_u2a_th != t_base) { add_rule(t_u2a_th, d_u2a_th); }
+                    if (t_u2a_th != t_base) { add_rule(t_u2a_th, d_u2a_th_eff); }
                     add_rule(t_base, d_base);
                 }
                 std::vector<common_chat_msg> m2 = { make_msg("user", U1), make_msg("assistant", A1), make_msg("user", U2) };
@@ -527,6 +556,30 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 llama_tokens tgt_all = *dp.prompt;
                 tgt_all.push_back(dp.id_last);
+                const int max_k = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+                // Fast target-vocab suffix match (L >= 5 -> zero-cost draft with no BPE boundary loss)
+                if (tgt_all.size() >= 8 && max_k > 0) {
+                    const size_t n_inp = tgt_all.size();
+                    const size_t scan_lo = n_inp > 4096 ? n_inp - 4096 : 0;
+                    const int max_l = (int) std::min<size_t>(8, n_inp - 2);
+                    const llama_token t0 = tgt_all[n_inp - 1], t1 = tgt_all[n_inp - 2];
+                    int best_l = 0; size_t best_end = 0;
+                    for (size_t end = n_inp - 1; end-- > scan_lo + 4; ) {
+                        if (tgt_all[end] != t0 || tgt_all[end - 1] != t1) { continue; }
+                        int l = 2;
+                        while (l < max_l && end >= (size_t) l && tgt_all[end - l] == tgt_all[n_inp - 1 - l]) { ++l; }
+                        if (l >= 5 && l > best_l) { best_l = l; best_end = end; if (best_l == max_l) break; }
+                    }
+                    if (best_l >= 5 && best_end + 1 < n_inp) {
+                        const size_t copy_n = std::min<size_t>((size_t) max_k, n_inp - (best_end + 1));
+                        if (copy_n >= (size_t) std::max(1, params.n_min)) {
+                            dp.result->assign(tgt_all.begin() + best_end + 1, tgt_all.begin() + best_end + 1 + copy_n);
+                            continue;
+                        }
+                    }
+                }
+                const size_t w_tail_sz = std::min<size_t>(4, tgt_all.size());
+                llama_tokens tail_toks(tgt_all.end() - w_tail_sz, tgt_all.end());
                 auto apply_rules = [&](std::string & s) -> bool {
                     bool hit = false;
                     for (const auto & kv : chat_map.rules) {
@@ -650,7 +703,11 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 if (!use_gpu_greedy) {
                     common_sampler_reset(smpl);
                 }
-                const int max_k = (dp.n_max > 0) ? std::min(params.n_max, dp.n_max) : params.n_max;
+                static const float cum_p_min = [] {
+                    const char * v = std::getenv("LLAMA_SPEC_CUM_P_MIN");
+                    return (v && *v) ? (float) std::atof(v) : 0.20f;
+                }();
+                float cum_p = 1.0f;
                 llama_tokens dft_ids;
                 dft_ids.reserve(max_k);
                 for (int k = 0; k < max_k; ++k) {
@@ -660,20 +717,33 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                         float top1_prob = 1.0f;
                         const float pre_prob = llama_get_sampled_pre_prob_ith(ctx_dft, -1, &top1_id, &top1_prob);
                         id = (top1_id != LLAMA_TOKEN_NULL) ? top1_id : llama_get_sampled_token_ith(ctx_dft, -1);
-                        if (id == LLAMA_TOKEN_NULL || (params.p_min > 0.0f && pre_prob >= 0.0f && top1_prob < params.p_min)) {
+                        if (id == LLAMA_TOKEN_NULL) {
                             break;
+                        }
+                        if (pre_prob >= 0.0f) {
+                            cum_p *= top1_prob;
+                            if (k > 0 && ((params.p_min > 0.0f && top1_prob < params.p_min) ||
+                                          (cum_p_min > 0.0f && cum_p < cum_p_min))) {
+                                break;
+                            }
                         }
                     } else {
                         common_sampler_sample(smpl, ctx_dft, -1, true);
                         const auto * cur_p = common_sampler_get_candidates(smpl, true);
-                        if (!cur_p || cur_p->size == 0 || cur_p->data[0].p < params.p_min) {
+                        if (!cur_p || cur_p->size == 0 || (k > 0 && cur_p->data[0].p < params.p_min)) {
                             break;
                         }
                         id = cur_p->data[0].id;
                         common_sampler_accept(smpl, id, true);
                     }
-                    if (llama_vocab_is_eog(vocab_dft, id) || llama_vocab_is_control(vocab_dft, id)) {
+                    if (llama_vocab_is_eog(vocab_dft, id)) {
                         break;
+                    }
+                    if (llama_vocab_is_control(vocab_dft, id)) {
+                        if (chat_map.dft_think_close.empty() ||
+                            common_token_to_piece(vocab_dft, id, /*special=*/ true) != chat_map.dft_think_close) {
+                            break;
+                        }
                     }
                     dft_ids.push_back(id);
                     if (k + 1 < max_k) {
@@ -689,16 +759,17 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 if (dft_ids.empty()) {
                     continue;
                 }
-                const std::string s_dft = common_detokenize(vocab_dft, dft_ids, /*special=*/ false);
+                const std::string s_dft = common_detokenize(vocab_dft, dft_ids, /*special=*/ true);
                 if (s_dft.empty()) {
                     continue;
                 }
-                const std::string s_tail = common_token_to_piece(vocab_tgt, dp.id_last, /*special=*/ false);
+                const std::string s_tail = common_detokenize(vocab_tgt, tail_toks, /*special=*/ true);
                 llama_tokens tgt_ids;
                 if (!s_tail.empty()) {
                     llama_tokens stitched = common_tokenize(vocab_tgt, s_tail + s_dft, /*add_special=*/ false, /*parse_special=*/ true);
-                    if (stitched.size() > 1 && stitched[0] == dp.id_last) {
-                        tgt_ids.assign(stitched.begin() + 1, stitched.end());
+                    if (stitched.size() > w_tail_sz &&
+                        std::equal(tail_toks.begin(), tail_toks.end(), stitched.begin())) {
+                        tgt_ids.assign(stitched.begin() + w_tail_sz, stitched.end());
                     }
                 }
                 if (tgt_ids.empty()) {

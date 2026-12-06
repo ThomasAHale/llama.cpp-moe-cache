@@ -594,7 +594,7 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
     }
     // Exact true top-k mass over uncached experts for missed-mass renorm & garbage-substitute pruning
     if constexpr (has_bias) {
-        if (config.missed_mass_alpha > 0.0f) {
+        if (config.missed_mass_alpha > 0.0f || config.tau_sub > 0.0f) {
             float u0 = (b0 < -1e4f) ? v0 : -INFINITY;
             float u1 = (b1 < -1e4f) ? v1 : -INFINITY;
             float u2 = (b2 < -1e4f) ? v2 : -INFINITY;
@@ -633,7 +633,7 @@ static __device__ __forceinline__ void topk_moe_512_r1_body(const float *       
     if (tid == 0) {
         float m_true = 0.0f;
         if constexpr (has_bias) {
-            if (config.missed_mass_alpha > 0.0f) {
+            if (config.missed_mass_alpha > 0.0f || config.tau_sub > 0.0f) {
                 int ci = 0, ui = 0;
                 float v_true_k = 0.0f;
                 for (int m = 0; m < n_expert_used; ++m) {
@@ -849,7 +849,7 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     // Exact true top-k mass over uncached experts for missed-mass renorm & garbage-substitute pruning
     // Uncached bias is encoded as (-1024.0f + exp_probs_b) in sync_route_bias so true selection score is v + (b + 1024.0f).
     if constexpr (has_bias) {
-        if (config.missed_mass_alpha > 0.0f) {
+        if (config.missed_mass_alpha > 0.0f || config.tau_sub > 0.0f) {
             const float u0_sel = (b0 < -512.0f) ? (v0 + (b0 + 1024.0f)) : -INFINITY;
             const float u1_sel = (b1 < -512.0f) ? (v1 + (b1 + 1024.0f)) : -INFINITY;
             float u0 = u0_sel;
@@ -888,7 +888,7 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     if (tid == 0) {
         float m_true = 0.0f;
         if constexpr (has_bias) {
-            if (config.missed_mass_alpha > 0.0f) {
+            if (config.missed_mass_alpha > 0.0f || config.tau_sub > 0.0f) {
                 int ci = 0, ui = 0;
                 float v_true_k = 0.0f;
                 for (int m = 0; m < n_expert_used; ++m) {
@@ -953,7 +953,7 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
             float denom;
             if constexpr (has_bias) {
                 if (config.missed_mass_alpha > 0.0f && m_true > 0.0f) {
-                    const float eff_m = (pre_prune_wt > 0.0f) ? (m_true * (wt_sum / pre_prune_wt)) : m_true;
+                    const float eff_m = fmaxf(wt_sum, (pre_prune_wt > 0.0f) ? (m_true * (wt_sum / pre_prune_wt)) : m_true);
                     denom = fmaxf((1.0f - config.missed_mass_alpha) * wt_sum + config.missed_mass_alpha * eff_m, 6.103515625e-5f) + config.norm_bias;
                 } else {
                     denom = (config.norm_bias != 0.0f) ? (wt_sum + config.norm_bias) : fmaxf(wt_sum, clamp_val);

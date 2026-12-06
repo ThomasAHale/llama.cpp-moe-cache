@@ -77,7 +77,7 @@ struct moe_cache_lru {
     std::vector<int32_t> n_res_layer; // [n_layer] resident slots per layer
     int32_t capacity() const { return n_slots - n_reserved; }
     int32_t layer_floor() const {
-        return n_group_layers > 1 ? (capacity() * 3) / (4 * n_group_layers) : 0;
+        return n_group_layers > 1 ? capacity() / (2 * n_group_layers) : 0;
     }
 
     std::vector<float>   crf;      // [n_layer*n_expert]
@@ -244,8 +244,8 @@ struct moe_cache_lru {
     int32_t victim(int32_t il) const {
         const int32_t fl = layer_floor();
         for (int attempt = 0; attempt < 3; ++attempt) {
-            const bool    skip_batch = (attempt == 0);
-            const int32_t floor      = (attempt < 2) ? fl : 0;
+            const bool    skip_batch = (attempt < 2);
+            const int32_t floor      = (attempt == 0) ? fl : 0;
             int32_t res = -1;
             double res_score = -1.0;
             for (int c = 0; c < n_class; ++c) {
@@ -4703,9 +4703,8 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
     bool first_decode = false;
     if (n_tokens > 1 && (n_tokens > pimpl->supergraph_max_tok || n_outputs < n_tokens)) {
         if (!pimpl->sg_prompt_active) {
-            if (!pimpl->sg_stage_done || pimpl->sg_stage_done->load(std::memory_order_acquire)) {
-                pimpl->commit_sg_h2d();
-            }
+            wait_stage();
+            pimpl->commit_sg_h2d();
             pimpl->sg_d2h_mode      = 0;
             pimpl->sg_prompt_active = true;
             pimpl->sg_prompt_staged = false;
@@ -4944,6 +4943,30 @@ bool llama_moe_cache::begin_decode_step(int64_t n_tokens, int64_t n_outputs, con
 
         // 2. Atomically commit background-staged misses into VRAM (zero quarantine holes during NVMe read!)
         if (pimpl->sg_stage_done && pimpl->sg_stage_done->load(std::memory_order_acquire)) {
+            if (pimpl->sg_commit_pos == 0) {
+                // Promote active top-k hits across all SG layers BEFORE evicting victims for misses
+                const int64_t delta_tok = std::max<int64_t>(1, pimpl->sg_refresh_n);
+                for (size_t hl = 0; hl < pimpl->sg_hits.size(); ++hl) {
+                    if (pimpl->sg_hits[hl].empty()) { continue; }
+                    const int32_t ig = pimpl->layers[hl].ig;
+                    if (ig >= 0) {
+                        auto & g = pimpl->groups[ig];
+                        const int32_t * slots = (const int32_t *) pimpl->layers[hl].slot_map->data;
+                        std::vector<int32_t> live_hits;
+                        live_hits.reserve(pimpl->sg_hits[hl].size());
+                        for (int32_t he : pimpl->sg_hits[hl]) {
+                            if (slots[he] < g.n_slots) { live_hits.push_back(he); }
+                        }
+                        if (!live_hits.empty()) {
+                            std::vector<moe_cache_lru::fill> dummy_f, dummy_c;
+                            size_t dummy_h = 0;
+                            g.lru.plan((int32_t) hl, live_hits.data(), live_hits.size(),
+                                delta_tok, 0, pimpl->n_zero, [](size_t) { return (size_t) 0; }, dummy_f, dummy_c, dummy_h);
+                        }
+                    }
+                    pimpl->sg_hits[hl].clear();
+                }
+            }
             std::vector<moe_cache_lru::fill> fills, cpu;
             size_t n_hit = 0;
             std::vector<bool> group_touched(pimpl->groups.size(), false);

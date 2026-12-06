@@ -2379,13 +2379,6 @@ static void mul_mat_vec_q_moe_launch(
         }
     };
 
-    if constexpr (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
-                  type == GGML_TYPE_Q6_K || type == GGML_TYPE_MXFP4) {
-        if (table_id == MMVQ_PARAMETERS_RDNA4 && nrows_x >= 512) {
-            launch_rpb(std::integral_constant<int, 4>{});
-            return;
-        }
-    }
     launch_rpb(std::integral_constant<int, 2>{});
 }
 
