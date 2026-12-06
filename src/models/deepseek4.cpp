@@ -789,11 +789,13 @@ ggml_tensor * llama_model_deepseek4::graph::build_hca_attention(
     ggml_tensor * k_all = ggml_concat(ctx0, raw_k, hca_k, 2);
     cb(k_all, "hca_k_all", il);
 
-    ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
-    ggml_tensor * hca_mask = inp_hca.kq_mask;
-
-    ggml_tensor * kq_mask = ggml_concat(ctx0, raw_mask, hca_mask, 0);
-    cb(kq_mask, "hca_kq_mask", il);
+    if (!hca_kq_mask) {
+        ggml_tensor * raw_mask = inp_attn->self_attn_mask.raw;
+        ggml_tensor * hca_mask = inp_hca.kq_mask;
+        hca_kq_mask = ggml_concat(ctx0, raw_mask, hca_mask, 0);
+        cb(hca_kq_mask, "hca_kq_mask", -1);
+    }
+    ggml_tensor * kq_mask = hca_kq_mask;
 
     ggml_tensor * out = build_attn_mha(q, k_all, k_all, kq_mask, nullptr, nullptr, nullptr, sinks, nullptr, 0, kq_scale, il);
     if (k_rot) {

@@ -73,7 +73,12 @@ struct moe_cache_lru {
     std::vector<int8_t>  list_of; // [n_slots] class list of the slot
     int32_t n_filled = 0;         // slots that hold an expert
     int32_t n_reserved = 0;       // spare slots unlinked by reserve_free
+    int32_t n_group_layers = 0;   // MoE layers sharing this LRU group
+    std::vector<int32_t> n_res_layer; // [n_layer] resident slots per layer
     int32_t capacity() const { return n_slots - n_reserved; }
+    int32_t layer_floor() const {
+        return n_group_layers > 1 ? (capacity() * 3) / (4 * n_group_layers) : 0;
+    }
 
     std::vector<float>   crf;      // [n_layer*n_expert]
     std::vector<int64_t> last_use; // [n_layer*n_expert] layer clock at the last use, -1 if not used
@@ -89,13 +94,15 @@ struct moe_cache_lru {
 
     void begin_batch() { ++batch_gen; }
 
-    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
+    void init(int32_t n_layer, int32_t n_expert, int32_t n_slots, int32_t n_group_layers = 0) {
         GGML_ASSERT(n_class == (int) std::log2(1.0f/(1.0f - std::exp2(-1.0f/crf_half_life))) + 1);
-        this->n_expert = n_expert;
-        this->n_slots  = n_slots;
-        this->empty    = n_slots;
+        this->n_expert       = n_expert;
+        this->n_slots        = n_slots;
+        this->empty          = n_slots;
+        this->n_group_layers = n_group_layers;
         slot_map.assign(n_layer, nullptr);
         key_of.assign(n_slots, -1);
+        n_res_layer.assign(n_layer, 0);
         prev.resize(n_slots);
         next.resize(n_slots);
         for (int32_t s = 0; s < n_slots; ++s) {
@@ -217,25 +224,32 @@ struct moe_cache_lru {
     }
 
     // the least recently used slot of list c that this plan() does not select, -1 if none
-    int32_t candidate(int c, int32_t il, bool skip_batch) const {
+    int32_t candidate(int c, int32_t il, bool skip_batch, int32_t floor) const {
         for (int32_t s = head[c]; s >= 0; s = next[s]) {
             if (skip_batch && batch_gen > 0 && fill_gen[s] == batch_gen) {
                 continue;
             }
-            if (!is_selected(il, key_of[s])) {
-                return s;
+            const int32_t key = key_of[s];
+            if (is_selected(il, key)) {
+                continue;
             }
+            if (floor > 0 && key >= 0 && n_res_layer[key_layer(key)] <= floor) {
+                continue;
+            }
+            return s;
         }
         return -1;
     }
 
     int32_t victim(int32_t il) const {
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const bool skip_batch = (attempt == 0);
+        const int32_t fl = layer_floor();
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            const bool    skip_batch = (attempt == 0);
+            const int32_t floor      = (attempt < 2) ? fl : 0;
             int32_t res = -1;
             double res_score = -1.0;
             for (int c = 0; c < n_class; ++c) {
-                const int32_t s = candidate(c, il, skip_batch);
+                const int32_t s = candidate(c, il, skip_batch, floor);
                 if (s < 0) {
                     continue;
                 }
@@ -357,13 +371,16 @@ struct moe_cache_lru {
         for (int32_t e : misses) {
             const int32_t s = victim(il);
             if (key_of[s] >= 0) {
-                slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+                const int32_t old_il = key_layer(key_of[s]);
+                slot_map[old_il][key_expert(key_of[s])] = empty;
+                n_res_layer[old_il]--;
             } else {
                 n_filled++;
             }
             const int32_t key = make_key(il, e);
             key_of[s] = key;
             slots[e]  = s;
+            n_res_layer[il]++;
             fill_gen[s] = batch_gen;
             move(s, class_of(key));
             fills.push_back({ e, s });
@@ -484,8 +501,8 @@ struct moe_cache_reader {
         size_t          size;
     };
 
-    static constexpr int32_t n_threads = 8;
-    static constexpr size_t  slot_size = 2ull*1024*1024; // per read
+    static constexpr int32_t n_threads = 12;
+    static constexpr size_t  slot_size = 5ull*1024*1024; // per read (1 ReadFile per 4.25 MiB expert slice)
     static constexpr int32_t n_slots   = 4*n_threads;    // per device, so that the reads run ahead of the uploads
 
 #ifdef _WIN32
@@ -2579,7 +2596,7 @@ struct llama_moe_cache::impl {
                 g.n_slots = 0;
                 continue;
             }
-            g.lru.init(model.layers.size(), n_expert, g.n_slots);
+            g.lru.init(model.layers.size(), n_expert, g.n_slots, (int32_t) g.layers.size());
             size_t n_scales = 0;
             for (const auto & rows : g.scale_rows) {
                 n_scales += std::count_if(rows.begin(), rows.end(), [](int64_t r) { return r > 0; });

@@ -1611,23 +1611,26 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
         const uint32_t stride_col_y, const uint32_t stride_col_dst, const uint32_t ids_stride) {
     const int lane = threadIdx.x;
     const int warp = threadIdx.y;
-    const int row0 = blockIdx.x * QK8_1;
-    const uint32_t tok = multi_tok ? blockIdx.z : 0u;
-    const bool shared_expert = (blockIdx.y == gridDim.y - 1);
+    const uint32_t tok      = multi_tok ? blockIdx.x : 0u;
+    const uint32_t row_blk  = multi_tok ? blockIdx.y : blockIdx.x;
+    const uint32_t exp_idx  = multi_tok ? blockIdx.z : blockIdx.y;
+    const uint32_t n_exp_g  = multi_tok ? (gridDim.z - 1) : (gridDim.y - 1);
+    const int row0 = (int) row_blk * QK8_1;
+    const bool shared_expert = (exp_idx == n_exp_g);
 
     const void * GGML_CUDA_RESTRICT vx    = shared_expert ? fusion.shared_up   : vx_ptr;
     const void * GGML_CUDA_RESTRICT vgate = shared_expert ? fusion.shared_gate : fusion.gate;
     float      * GGML_CUDA_RESTRICT dst   = shared_expert
         ? (multi_tok ? (fusion.shared_dst + tok * fusion.shared_stride_col_dst) : fusion.shared_dst)
-        : (multi_tok ? (dst_ptr + tok * stride_col_dst + blockIdx.y * stride_channel_dst) : (dst_ptr + blockIdx.y * stride_channel_dst));
+        : (multi_tok ? (dst_ptr + tok * stride_col_dst + exp_idx * stride_channel_dst) : (dst_ptr + exp_idx * stride_channel_dst));
     block_q8_1 * GGML_CUDA_RESTRICT qdst  = shared_expert
         ? (multi_tok ? (fusion.shared_q8_1_dst + (size_t) tok * (nrows_x / QK8_1)) : fusion.shared_q8_1_dst)
-        : (multi_tok ? (fusion.q8_1_dst + ((size_t) tok * (gridDim.y - 1) + blockIdx.y) * (nrows_x / QK8_1)) : (fusion.q8_1_dst + blockIdx.y * (nrows_x / QK8_1)));
+        : (multi_tok ? (fusion.q8_1_dst + ((size_t) tok * n_exp_g + exp_idx) * (nrows_x / QK8_1)) : (fusion.q8_1_dst + exp_idx * (nrows_x / QK8_1)));
 
     int channel_x = 0;
     int channel_y = 0;
     if (!shared_expert) {
-        const int32_t id_signed = multi_tok ? ids_ptr[tok * ids_stride + blockIdx.y] : ids_ptr[blockIdx.y];
+        const int32_t id_signed = multi_tok ? ids_ptr[tok * ids_stride + exp_idx] : ids_ptr[exp_idx];
         if (id_signed < 0) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
@@ -1636,7 +1639,7 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
                 }
             }
             if (warp == 0) {
-                block_q8_1 * bq = qdst + blockIdx.x;
+                block_q8_1 * bq = qdst + row_blk;
                 bq->qs[lane] = 0;
                 if (lane == 0) {
                     bq->ds = make_half2(__float2half(0.0f), __float2half(0.0f));
@@ -1645,7 +1648,7 @@ static __global__ void mul_mat_vec_q_id6_q8_1(
             return;
         }
         channel_x = id_signed;
-        channel_y = fastmodulo(blockIdx.y, nchannels_y);
+        channel_y = fastmodulo(exp_idx, nchannels_y);
     }
 
     const block_q8_1 * y = ((const block_q8_1 *) vy_ptr) + (multi_tok ? (tok * stride_col_y) : 0u) + channel_y * stride_channel_y;
@@ -1935,7 +1938,7 @@ id6_q8_1_epilogue:
         const float d = amax / 127.0f;
         const int8_t q = (d == 0.0f) ? 0 : (int8_t) roundf(v / d);
         const int sumi = warp_reduce_sum<QK8_1>((int) q);
-        block_q8_1 * bq = qdst + blockIdx.x;
+        block_q8_1 * bq = qdst + row_blk;
         bq->qs[lane] = q;
         if (lane == 0) {
             bq->ds = make_half2(__float2half(d), __float2half(d * (float) sumi));
@@ -3080,7 +3083,9 @@ void ggml_cuda_mul_mat_vec_q(
         if (r_buf != nullptr && s_buf != nullptr) {
             fusion_local.q8_1_dst        = (block_q8_1 *) r_buf;
             fusion_local.shared_q8_1_dst = (block_q8_1 *) s_buf;
-            const dim3 grid(ne01 / QK8_1, nchannels_dst + 1, (unsigned int) ncols_dst);
+            const dim3 grid = (ncols_dst == 1)
+                ? dim3(ne01 / QK8_1, nchannels_dst + 1, 1)
+                : dim3((unsigned int) ncols_dst, ne01 / QK8_1, nchannels_dst + 1);
             const dim3 block(WARP_SIZE, 8, 1);
             const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
             const uint3 nchannels_y_fd = init_fastdiv_values(nchannels_y);

@@ -1345,6 +1345,7 @@ struct llama_model_deepseek4 : public llama_model_base {
     bool lid_k_hdmd() const override { return true; }
 
     struct graph : public llm_graph_context {
+        mutable ggml_tensor * hca_kq_mask = nullptr;
         struct no_build {};
         graph(const llm_graph_params & params, no_build) : llm_graph_context(params) {}
         graph(const llm_graph_params & params);
