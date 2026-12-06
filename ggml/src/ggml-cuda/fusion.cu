@@ -2419,6 +2419,75 @@ static bool ggml_cuda_match_affine_sigmoid_scale(const ggml_cgraph * cgraph, int
     return true;
 }
 
+static bool ggml_cuda_match_softmax_pool_dim1(
+        const ggml_cgraph * cgraph, int i, bool check_runtime,
+        const ggml_tensor *& out_values, const ggml_tensor *& out_scores) {
+    out_values = nullptr;
+    out_scores = nullptr;
+    if (i < 0 || i + 8 >= cgraph->n_nodes) {
+        return false;
+    }
+    static constexpr ggml_op ops[9] = {
+        GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_PERMUTE, GGML_OP_CONT,
+        GGML_OP_SOFT_MAX, GGML_OP_MUL, GGML_OP_SUM_ROWS, GGML_OP_PERMUTE, GGML_OP_CONT
+    };
+    const int out_idx = i + 8;
+    if (!ggml_can_fuse_subgraph(cgraph, i, 9, ops, &out_idx, 1)) {
+        return false;
+    }
+    const ggml_tensor * p0  = cgraph->nodes[i + 0];
+    const ggml_tensor * c0  = cgraph->nodes[i + 1];
+    const ggml_tensor * p1  = cgraph->nodes[i + 2];
+    const ggml_tensor * c1  = cgraph->nodes[i + 3];
+    const ggml_tensor * sm  = cgraph->nodes[i + 4];
+    const ggml_tensor * mul = cgraph->nodes[i + 5];
+    const ggml_tensor * sr  = cgraph->nodes[i + 6];
+    const ggml_tensor * p2  = cgraph->nodes[i + 7];
+    const ggml_tensor * dst = cgraph->nodes[i + 8];
+    if (c0->src[0] != p0 || c1->src[0] != p1 || sr->src[0] != mul || p2->src[0] != sr || dst->src[0] != p2) {
+        return false;
+    }
+    const ggml_tensor * val_c = nullptr;
+    const ggml_tensor * scr_c = nullptr;
+    if (sm->src[0] == c1 && ((mul->src[0] == c0 && mul->src[1] == sm) || (mul->src[0] == sm && mul->src[1] == c0))) {
+        val_c = p0->src[0];
+        scr_c = p1->src[0];
+    } else if (sm->src[0] == c0 && ((mul->src[0] == c1 && mul->src[1] == sm) || (mul->src[0] == sm && mul->src[1] == c1))) {
+        val_c = p1->src[0];
+        scr_c = p0->src[0];
+    } else {
+        return false;
+    }
+    if (!val_c || !scr_c || sm->src[1] != nullptr || sm->src[2] != nullptr) {
+        return false;
+    }
+    float sm_scale = 0.0f, sm_max_bias = 0.0f;
+    memcpy(&sm_scale,    (const float *) sm->op_params + 0, sizeof(float));
+    memcpy(&sm_max_bias, (const float *) sm->op_params + 1, sizeof(float));
+    if (sm_scale != 1.0f || sm_max_bias != 0.0f) {
+        return false;
+    }
+    if (val_c->type != GGML_TYPE_F32 || scr_c->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(val_c) || !ggml_is_contiguous(scr_c) || !ggml_is_contiguous(dst) ||
+        !ggml_are_same_shape(val_c, scr_c) || val_c->ne[3] != 1) {
+        return false;
+    }
+    // Verify permute swaps dim 0 and dim 1 (D, R, B -> R, D, B -> 1, D, B -> D, 1, B)
+    if (p0->ne[0] != val_c->ne[1] || p0->ne[1] != val_c->ne[0] || p0->ne[2] != val_c->ne[2] ||
+        p1->ne[0] != val_c->ne[1] || p1->ne[1] != val_c->ne[0] || p1->ne[2] != val_c->ne[2] ||
+        p0->nb[0] != val_c->nb[1] || p0->nb[1] != val_c->nb[0] ||
+        p1->nb[0] != scr_c->nb[1] || p1->nb[1] != scr_c->nb[0] ||
+        dst->ne[0] != val_c->ne[0] || dst->ne[1] != 1 || dst->ne[2] != val_c->ne[2] || dst->ne[3] != 1) {
+        return false;
+    }
+    if (check_runtime && !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 9, &out_idx, 1)) {
+        return false;
+    }
+    out_values = val_c;
+    out_scores = scr_c;
+    return true;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -3729,6 +3798,15 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         return 3;
     }
 
+    {
+        const ggml_tensor * sp_val = nullptr;
+        const ggml_tensor * sp_scr = nullptr;
+        if (ggml_cuda_match_softmax_pool_dim1(cgraph, i, /*check_runtime=*/ true, sp_val, sp_scr)) {
+            ggml_cuda_op_softmax_pool_dim1(*cuda_ctx, sp_val, sp_scr, cgraph->nodes[i + 8]);
+            return 8;
+        }
+    }
+
     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
         return 3;
@@ -4258,6 +4336,17 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             add_alloc_deps(i, i + 3);
             i += 3;
             continue;
+        }
+
+        // Keep inputs of dim-1 weighted softmax-pool alive until final CONT.
+        {
+            const ggml_tensor * sp_val = nullptr;
+            const ggml_tensor * sp_scr = nullptr;
+            if (ggml_cuda_match_softmax_pool_dim1(cgraph, i, /*check_runtime=*/ false, sp_val, sp_scr)) {
+                add_alloc_deps(i, i + 8);
+                i += 8;
+                continue;
+            }
         }
 
         // Keep inputs of DSV4_HC_PRE -> RMS_NORM -> MUL alive until MUL.

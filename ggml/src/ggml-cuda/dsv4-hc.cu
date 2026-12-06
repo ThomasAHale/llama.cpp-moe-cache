@@ -943,3 +943,48 @@ void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
     }
 }
+
+static __global__ void softmax_pool_dim1_f32(
+        const float * __restrict__ values,
+        const float * __restrict__ scores,
+        float * __restrict__       dst,
+        int64_t D,
+        int64_t R,
+        int64_t B) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= D * B) {
+        return;
+    }
+    const int64_t d = idx % D;
+    const int64_t b = idx / D;
+    const float * vp = values + b * (D * R) + d;
+    const float * sp = scores + b * (D * R) + d;
+
+    float max_s = -INFINITY;
+    for (int64_t r = 0; r < R; ++r) {
+        max_s = fmaxf(max_s, sp[r * D]);
+    }
+    float sum_w = 0.0f;
+    float acc   = 0.0f;
+    for (int64_t r = 0; r < R; ++r) {
+        const float w = expf(sp[r * D] - max_s);
+        sum_w += w;
+        acc   += w * vp[r * D];
+    }
+    dst[b * D + d] = (sum_w > 0.0f) ? (acc / sum_w) : 0.0f;
+}
+
+void ggml_cuda_op_softmax_pool_dim1(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * values,
+        const ggml_tensor * scores,
+        ggml_tensor * dst) {
+    const int64_t D = values->ne[0];
+    const int64_t R = values->ne[1];
+    const int64_t B = values->ne[2];
+    const int bs = 256;
+    const dim3 grid((unsigned int) ((D * B + bs - 1) / bs), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(softmax_pool_dim1_f32, lp,
+            (const float *) values->data, (const float *) scores->data, (float *) dst->data,
+            D, R, B);
+}

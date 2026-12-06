@@ -27,3 +27,9 @@ void ggml_cuda_op_dsv4_hc_pre_rms_norm_mul(ggml_backend_cuda_context & ctx,
         const ggml_tensor * pre_node,
         const ggml_tensor * rms_norm_node,
         ggml_tensor * mul_node);
+
+// Fused dim-1 weighted softmax-pool: out[d,0,b] = sum_r softmax_r(scores[d,r,b]) * values[d,r,b]
+void ggml_cuda_op_softmax_pool_dim1(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * values,
+        const ggml_tensor * scores,
+        ggml_tensor * dst);

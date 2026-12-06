@@ -248,9 +248,90 @@ static __global__ void top_k_radix_gather(
     }
 }
 
+static __global__ void top_k_radix_single_block_f32(
+        const float * __restrict__ src,
+        int * __restrict__ dst,
+        int ncols,
+        int k) {
+    constexpr int BLOCK_SIZE = 512;
+    constexpr int NBINS = 256;
+    const int row = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float * row_src = src + (size_t) row * ncols;
+    int * row_dst = dst + (size_t) row * k;
+
+    __shared__ int      s_hist[NBINS];
+    __shared__ uint32_t s_prefix;
+    __shared__ uint32_t s_mask;
+    __shared__ int      s_rank;
+    __shared__ int      s_gt_pos;
+    __shared__ int      s_eq_pos;
+
+    if (tid == 0) {
+        s_prefix = 0u;
+        s_mask   = 0u;
+        s_rank   = k;
+        s_gt_pos = 0;
+        s_eq_pos = 0;
+    }
+    __syncthreads();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < NBINS) {
+            s_hist[tid] = 0;
+        }
+        __syncthreads();
+
+        const uint32_t prefix = s_prefix;
+        const uint32_t mask   = s_mask;
+        for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+            const uint32_t key = top_k_float_to_ordered(row_src[col]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&s_hist[(key >> shift) & (NBINS - 1)], 1);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int rem = s_rank;
+            int bin = NBINS - 1;
+            while (bin > 0 && s_hist[bin] < rem) {
+                rem -= s_hist[bin];
+                --bin;
+            }
+            s_prefix = prefix | ((uint32_t) bin << shift);
+            s_mask   = mask   | ((uint32_t) (NBINS - 1) << shift);
+            s_rank   = rem;
+        }
+        __syncthreads();
+    }
+
+    const uint32_t threshold = s_prefix;
+    const int eq_need = s_rank;
+    const int gt_max  = k - eq_need;
+    for (int col = tid; col < ncols; col += BLOCK_SIZE) {
+        const uint32_t key = top_k_float_to_ordered(row_src[col]);
+        if (key > threshold) {
+            const int p = atomicAdd(&s_gt_pos, 1);
+            if (p < gt_max) {
+                row_dst[p] = col;
+            }
+        } else if (key == threshold) {
+            const int p = atomicAdd(&s_eq_pos, 1);
+            if (p < eq_need) {
+                row_dst[gt_max + p] = col;
+            }
+        }
+    }
+}
+
 static void top_k_radix_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, cudaStream_t stream) {
+    if (nrows >= 1 && nrows <= 8 && ncols <= 65536) {
+        top_k_radix_single_block_f32<<<(unsigned int) nrows, 512, 0, stream>>>(src, dst, ncols, k);
+        return;
+    }
     constexpr int BLOCK_SIZE = 256;
     constexpr int RADIX_BITS = 8;
     constexpr int NBINS = 1 << RADIX_BITS;
