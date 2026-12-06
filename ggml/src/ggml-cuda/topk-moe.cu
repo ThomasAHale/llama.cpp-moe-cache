@@ -186,17 +186,6 @@ __global__ void topk_moe_cuda(const float *         logits,
 #else
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
 #endif // defined(GGML_USE_MUSA)
-    if (row >= n_rows) {
-        return;
-    }
-
-    logits += n_experts * row;
-    weights += n_expert_used * row;
-    ids += n_experts * row;
-    if (slots_out != nullptr) {
-        slots_out += n_expert_used * row;
-    }
-
     constexpr int experts_per_thread = calc_experts_per_thread(n_experts, warp_size);
 
     float wt[experts_per_thread];
@@ -208,14 +197,28 @@ __global__ void topk_moe_cuda(const float *         logits,
     }
 
     ggml_cuda_pdl_sync();
+    if (row < n_rows) {
+        const float * row_logits = logits + n_experts * row;
 #pragma unroll
-    for (int i = 0; i < n_experts; i += warp_size) {
-        const int expert  = i + threadIdx.x;
-        wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? logits[expert] : -INFINITY;
+        for (int i = 0; i < n_experts; i += warp_size) {
+            const int expert  = i + threadIdx.x;
+            wt[i / warp_size] = (n_experts % warp_size == 0 || expert < n_experts) ? row_logits[expert] : -INFINITY;
+        }
     }
 
     // Weights and IDs can alias logits, so wait until every row in the block reads its logits.
     __syncthreads();
+
+    if (row >= n_rows) {
+        return;
+    }
+
+    logits += n_experts * row;
+    weights += n_expert_used * row;
+    ids += n_experts * row;
+    if (slots_out != nullptr) {
+        slots_out += n_expert_used * row;
+    }
 
     if (!config.delayed_softmax) {
         if (config.use_sigmoid) {

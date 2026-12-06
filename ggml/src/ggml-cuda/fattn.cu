@@ -144,7 +144,7 @@ bool ggml_cuda_flash_attn_ext_tile_shall_use_sparse(const int cc, const ggml_ten
         return false;
     }
 
-    if (GGML_CUDA_CC_IS_GCN(cc)) {
+    if (GGML_CUDA_CC_IS_GCN(cc) || GGML_CUDA_CC_IS_RDNA(cc)) {
         // Sparse compaction is not beneficial when the selected positions exceed 25% of the KV cache.
         if (n_kv_max > n_kv/4) {
             return false;

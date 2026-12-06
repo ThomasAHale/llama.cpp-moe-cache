@@ -220,6 +220,8 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * shared_weight = shared_up->src[0];
     const bool same_or_mixed = (weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1]) ||
                                (weight->type == GGML_TYPE_Q3_K && shared_weight->type == GGML_TYPE_Q4_K) ||
+                               ((weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K) &&
+                                shared_weight->type == GGML_TYPE_Q6_K) ||
                                ((weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K) &&
                                 shared_weight->type == GGML_TYPE_Q8_0);
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
@@ -2437,6 +2439,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             sx != node && sx->view_src != node &&
             ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
              (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K) ||
+             ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
              ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) &&
             sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
             ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
@@ -3813,6 +3816,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 }
                 if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
                     (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K) ||
+                    ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
                     ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
@@ -4044,11 +4048,12 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             continue;
         }
 
-        // Keep inputs alive for Fused Q8_0 router MUL_MAT + [CPY] + topk_moe + [slot_map GET_ROWS].
+        // Keep inputs alive for Fused F32/Q8_0/Q4_K router MUL_MAT + [CPY] + topk_moe + [slot_map GET_ROWS].
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
                 cgraph->nodes[i]->src[0] &&
                 ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 && (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512)) ||
-                 ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_K) && cgraph->nodes[i]->src[0]->ne[1] == 512)) &&
+                 ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_K) &&
+                  (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512))) &&
                 cgraph->nodes[i]->src[1] && cgraph->nodes[i]->src[1]->ne[1] == 1 &&
                 i + 2 < cgraph->n_nodes) {
             const bool has_cpy_view = i + 2 < cgraph->n_nodes &&
@@ -4056,12 +4061,13 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 cgraph->nodes[i + 2]->src[0] == cgraph->nodes[i];
             const bool has_cpy = !has_cpy_view && cgraph->nodes[i + 1]->op == GGML_OP_CPY && cgraph->nodes[i + 1]->src[0] == cgraph->nodes[i];
             const int  sm_idx  = has_cpy_view ? i + 3 : (has_cpy ? i + 2 : i + 1);
-            if (sm_idx < cgraph->n_nodes && cgraph->nodes[sm_idx]->op == GGML_OP_SOFT_MAX &&
+            if (sm_idx < cgraph->n_nodes &&
+                    (cgraph->nodes[sm_idx]->op == GGML_OP_SOFT_MAX || cgraph->nodes[sm_idx]->op == GGML_OP_UNARY) &&
                     cgraph->nodes[sm_idx]->src[0] == cgraph->nodes[i]) {
                 ggml_cuda_topk_moe_args args;
                 if (ggml_cuda_topk_moe_fusion(cgraph, sm_idx, args) &&
-                        !args.delayed_softmax && !args.sigmoid && !args.sqrt_softplus && args.n_groups <= 0) {
-                    int end = sm_idx + 1 + (args.prob_bias ? 1 : 0) + 3 + (args.norm ? 5 : 0) + (args.scale ? 1 : 0);
+                        !args.delayed_softmax && args.n_groups <= 0) {
+                    int end = sm_idx + 1 + (args.sqrt_softplus ? 1 : 0) + (args.prob_bias ? 1 : 0) + 3 + (args.norm ? 5 : 0) + (args.scale ? 1 : 0);
                     if (end + 2 < cgraph->n_nodes && cgraph->nodes[end + 1]->op == GGML_OP_CONT &&
                             cgraph->nodes[end + 2]->op == GGML_OP_RESHAPE && end + 3 < cgraph->n_nodes &&
                             cgraph->nodes[end + 3]->op == GGML_OP_GET_ROWS) {
