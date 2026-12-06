@@ -9,6 +9,9 @@
 #include <utility>
 #include <vector>
 
+// Defined in ggml-cuda.cu, called from fusion.cu for contiguous CONT + MUL_MAT elision
+bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 #ifdef USE_CUDA_GRAPH
 // cudaGraphExecUpdate keeps stale kernel cluster dims (cuBLAS sm90), re-instantiate when they change
 // TODO: add a test, fails on H100 (driver 590.48.01, CUDA runtime 12.9.79, cuBLAS 12.9.1.4) for F16 MUL_MAT with
@@ -16,6 +19,9 @@
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && CUDART_VERSION >= 11080
 #define USE_CUDA_GRAPH_CLUSTER_CHECK
 #endif
+
+// Defined in ggml-cuda.cu, called from fusion.cu for contiguous CONT + MUL_MAT elision
+bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
 // cluster dims of a clustered kernel node
@@ -31,6 +37,9 @@ struct ggml_cuda_graph_cluster {
 
 struct ggml_cuda_graph_instance {
     cudaGraphExec_t handle = nullptr;
+// Defined in ggml-cuda.cu, called from fusion.cu for contiguous CONT + MUL_MAT elision
+bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters;
 #endif
@@ -40,6 +49,9 @@ struct ggml_cuda_graph_instance {
 #endif // USE_CUDA_GRAPH
 
 struct ggml_cuda_graph {
+// Defined in ggml-cuda.cu, called from fusion.cu for contiguous CONT + MUL_MAT elision
+bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
+
 #ifdef USE_CUDA_GRAPH
     ~ggml_cuda_graph() {
         for (cudaGraphExec_t instance : instances) {

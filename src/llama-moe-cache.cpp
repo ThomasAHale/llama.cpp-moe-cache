@@ -1158,7 +1158,7 @@ struct llama_moe_cache::impl {
     }();
     const int64_t supergraph_max_tok = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_MAX_TOK");
-        return v && *v ? std::max<int64_t>(1, (int64_t) atoi(v)) : 8;
+        return v && *v ? std::max<int64_t>(1, (int64_t) atoi(v)) : 16;
     }();
     const int64_t sg_refresh_n = [] {
         const char * v = getenv("LLAMA_MOE_CACHE_SG_REFRESH");
@@ -5185,12 +5185,12 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     }
 
     const bool full_res_il = pimpl->is_full_resident_layer(il);
-    if (full_res_il && selected_experts->ne[1] > 8) {
+    if (full_res_il && selected_experts->ne[1] > pimpl->supergraph_max_tok) {
         const auto & l = pimpl->layers[il];
         const auto & g = pimpl->groups[l.ig];
         for (size_t ip = 0; ip < l.experts.size() && ip < g.banks.size(); ++ip) {
             if (g.banks[ip]->type != l.experts[ip]->type) {
-                return {}; // prefill uses native host precision; decode (<= 8) keeps splits=1/1
+                return {}; // prefill uses native host precision; decode (<= supergraph_max_tok) keeps splits=1/1
             }
         }
     }
@@ -5223,7 +5223,7 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         pimpl->layers[il].slot_map_dev != nullptr;
     const bool sg_direct = tid_direct || (sg_layer_ready &&
         selected_experts->ne[1] > 0 && (full_res_il || selected_experts->ne[1] <= pimpl->supergraph_max_tok) &&
-        (full_res_il || selected_experts->ne[1] <= 8 || (pimpl->sg_prompt && selected_experts->ne[1] > pimpl->sg_prompt_min)) &&
+        (full_res_il || selected_experts->ne[1] <= pimpl->supergraph_max_tok || (pimpl->sg_prompt && selected_experts->ne[1] > pimpl->sg_prompt_min)) &&
         (full_res_il || pimpl->draft_mode || pimpl->is_supergraph_layer(il)));
     ggml_tensor * cpu_map  = (!sg_direct && cpu_part && !sg_refresh_layer) ? pimpl->get_cpu_map(il, selected_experts->ne[1]) : nullptr;
     ggml_tensor * slot_map = sg_direct ? pimpl->layers[il].slot_map_dev :

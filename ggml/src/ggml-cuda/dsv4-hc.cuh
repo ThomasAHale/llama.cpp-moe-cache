@@ -34,6 +34,27 @@ void ggml_cuda_op_softmax_pool_dim1(ggml_backend_cuda_context & ctx,
         const ggml_tensor * scores,
         ggml_tensor * dst);
 
+// Fused virtual-concat + [padded overlap split-]gather + dim-1 weighted softmax-pool
+void ggml_cuda_op_softmax_pool_dim1_indexed(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * v_base, const ggml_tensor * v_cur,
+        const ggml_tensor * s_base, const ggml_tensor * s_cur,
+        const ggml_tensor * idxs,
+        ggml_tensor * dst,
+        int64_t D, int64_t R_half, int64_t B,
+        float pad_v, float pad_s, bool split_overlap);
+
+// Fused 1- or 2-pair GET_ROWS -> [VIEW] -> SET_ROWS gather-scatter copy
+void ggml_cuda_op_gather_scatter_rows(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, ggml_tensor * dst0,
+        const ggml_tensor * sidx0, const ggml_tensor * didx0,
+        const ggml_tensor * src1, ggml_tensor * dst1,
+        const ggml_tensor * sidx1, const ggml_tensor * didx1);
+
+// Fused GET_ROWS + ADD (indexed row bias add)
+void ggml_cuda_op_get_rows_add(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * table, const ggml_tensor * idxs,
+        const ggml_tensor * other, ggml_tensor * dst);
+
 // DeepSeek-V4 FFN Mega-Epilogue: moe_weighted_reduction + ADD(moe_out, shexp) + [gate] DSV4_HC_POST -> RESHAPE -> RMS_NORM [-> MUL] (+ inline Q8_1)
 void ggml_cuda_op_dsv4_ffn_mega_epilogue(ggml_backend_cuda_context & ctx,
         const ggml_tensor * experts,

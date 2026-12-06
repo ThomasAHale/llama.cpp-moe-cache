@@ -1545,3 +1545,237 @@ void ggml_cuda_op_softmax_pool_dim1(ggml_backend_cuda_context & ctx,
             (const float *) values->data, (const float *) scores->data, (float *) dst->data,
             D, R, B);
 }
+
+static __global__ void softmax_pool_dim1_indexed_f32(
+        const float * __restrict__ v_base, const float * __restrict__ v_cur,
+        const float * __restrict__ s_base, const float * __restrict__ s_cur,
+        const int32_t * __restrict__ idxs,
+        float * __restrict__ dst,
+        int64_t D, int64_t R_half, int64_t B,
+        int64_t N0, int64_t N1,
+        int64_t vb_s1, int64_t vc_s1, int64_t sb_s1, int64_t sc_s1,
+        float pad_v, float pad_s, bool split_overlap) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= D * B) {
+        return;
+    }
+    const int64_t d      = idx % D;
+    const int64_t b      = idx / D;
+    const int64_t R      = split_overlap ? (2 * R_half) : R_half;
+    const int64_t n_read = R_half * B;
+
+    auto load_elem = [&](const float * base, const float * cur, int64_t b_s1, int64_t c_s1, float pad, int64_t r) -> float {
+        const int64_t half    = (split_overlap && r >= R_half) ? 1 : 0;
+        const int64_t ri      = r - half * R_half;
+        const int64_t row_idx = idxs[half * n_read + b * R_half + ri];
+        const int64_t col     = half * D + d;
+        if (row_idx >= 0 && row_idx < N0) {
+            return base[row_idx * b_s1 + col];
+        }
+        if (row_idx >= N0 && row_idx < N0 + N1) {
+            return cur[(row_idx - N0) * c_s1 + col];
+        }
+        return pad;
+    };
+
+    float max_s = -INFINITY;
+    for (int64_t r = 0; r < R; ++r) {
+        max_s = fmaxf(max_s, load_elem(s_base, s_cur, sb_s1, sc_s1, pad_s, r));
+    }
+    float sum_w = 0.0f;
+    float acc   = 0.0f;
+    for (int64_t r = 0; r < R; ++r) {
+        const float w = expf(load_elem(s_base, s_cur, sb_s1, sc_s1, pad_s, r) - max_s);
+        sum_w += w;
+        acc   += w * load_elem(v_base, v_cur, vb_s1, vc_s1, pad_v, r);
+    }
+    dst[b * D + d] = (sum_w > 0.0f) ? (acc / sum_w) : 0.0f;
+}
+
+static __global__ void softmax_pool_dim1_indexed_par_f32(
+        const float * __restrict__ v_base, const float * __restrict__ v_cur,
+        const float * __restrict__ s_base, const float * __restrict__ s_cur,
+        const int32_t * __restrict__ idxs,
+        float * __restrict__ dst,
+        int64_t D, int64_t R_half, int64_t B,
+        int64_t N0, int64_t N1,
+        int64_t vb_s1, int64_t vc_s1, int64_t sb_s1, int64_t sc_s1,
+        float pad_v, float pad_s, bool split_overlap) {
+    // blockDim = (16, 16): tx covers 16 consecutive d columns (coalesced), ty splits R into 16 parallel chunks
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t d = (int64_t) blockIdx.x * 16 + tx;
+    const int64_t b = (int64_t) blockIdx.y;
+    if (d >= D || b >= B) {
+        return;
+    }
+    const int64_t R      = split_overlap ? (2 * R_half) : R_half;
+    const int64_t n_read = R_half * B;
+
+    float m = -INFINITY;
+    float s = 0.0f;
+    float a = 0.0f;
+    for (int64_t r = ty; r < R; r += 16) {
+        const int64_t half    = (split_overlap && r >= R_half) ? 1 : 0;
+        const int64_t ri      = r - half * R_half;
+        const int64_t row_idx = idxs[half * n_read + b * R_half + ri];
+        const int64_t col     = half * D + d;
+        float sv, vv;
+        if (row_idx >= 0 && row_idx < N0) {
+            sv = s_base[row_idx * sb_s1 + col];
+            vv = v_base[row_idx * vb_s1 + col];
+        } else if (row_idx >= N0 && row_idx < N0 + N1) {
+            sv = s_cur[(row_idx - N0) * sc_s1 + col];
+            vv = v_cur[(row_idx - N0) * vc_s1 + col];
+        } else {
+            sv = pad_s;
+            vv = pad_v;
+        }
+        const float m_new = fmaxf(m, sv);
+        const float alpha = (m > -INFINITY) ? expf(m - m_new) : 0.0f;
+        const float beta  = expf(sv - m_new);
+        s = s * alpha + beta;
+        a = a * alpha + beta * vv;
+        m = m_new;
+    }
+
+    __shared__ float sm_m[16][16];
+    __shared__ float sm_s[16][16];
+    __shared__ float sm_a[16][16];
+    sm_m[ty][tx] = m;
+    sm_s[ty][tx] = s;
+    sm_a[ty][tx] = a;
+    __syncthreads();
+
+    for (int step = 8; step >= 1; step >>= 1) {
+        if (ty < step) {
+            const float m1 = sm_m[ty + step][tx];
+            const float s1 = sm_s[ty + step][tx];
+            const float a1 = sm_a[ty + step][tx];
+            const float m_new = fmaxf(m, m1);
+            const float a0 = (m  > -INFINITY) ? expf(m  - m_new) : 0.0f;
+            const float a1s = (m1 > -INFINITY) ? expf(m1 - m_new) : 0.0f;
+            s = s * a0 + s1 * a1s;
+            a = a * a0 + a1 * a1s;
+            m = m_new;
+            sm_m[ty][tx] = m;
+            sm_s[ty][tx] = s;
+            sm_a[ty][tx] = a;
+        }
+        __syncthreads();
+    }
+    if (ty == 0) {
+        dst[b * D + d] = (s > 0.0f) ? (a / s) : 0.0f;
+    }
+}
+
+void ggml_cuda_op_softmax_pool_dim1_indexed(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * v_base, const ggml_tensor * v_cur,
+        const ggml_tensor * s_base, const ggml_tensor * s_cur,
+        const ggml_tensor * idxs,
+        ggml_tensor * dst,
+        int64_t D, int64_t R_half, int64_t B,
+        float pad_v, float pad_s, bool split_overlap) {
+    const int64_t N0 = v_base->ne[1];
+    const int64_t N1 = v_cur->ne[1];
+    const int64_t R  = split_overlap ? (2 * R_half) : R_half;
+    if (R >= 32) {
+        const dim3 grid((unsigned int) ((D + 15) / 16), (unsigned int) B, 1);
+        const dim3 block(16, 16, 1);
+        const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+        ggml_cuda_kernel_launch(softmax_pool_dim1_indexed_par_f32, lp,
+                (const float *) v_base->data, (const float *) v_cur->data,
+                (const float *) s_base->data, (const float *) s_cur->data,
+                (const int32_t *) idxs->data, (float *) dst->data,
+                D, R_half, B, N0, N1,
+                (int64_t) (v_base->nb[1] / sizeof(float)), (int64_t) (v_cur->nb[1] / sizeof(float)),
+                (int64_t) (s_base->nb[1] / sizeof(float)), (int64_t) (s_cur->nb[1] / sizeof(float)),
+                pad_v, pad_s, split_overlap);
+        return;
+    }
+    const int bs = 256;
+    const dim3 grid((unsigned int) ((D * B + bs - 1) / bs), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(softmax_pool_dim1_indexed_f32, lp,
+            (const float *) v_base->data, (const float *) v_cur->data,
+            (const float *) s_base->data, (const float *) s_cur->data,
+            (const int32_t *) idxs->data, (float *) dst->data,
+            D, R_half, B, N0, N1,
+            (int64_t) (v_base->nb[1] / sizeof(float)), (int64_t) (v_cur->nb[1] / sizeof(float)),
+            (int64_t) (s_base->nb[1] / sizeof(float)), (int64_t) (s_cur->nb[1] / sizeof(float)),
+            pad_v, pad_s, split_overlap);
+}
+
+static __global__ void gather_scatter_rows_f32(
+        const float * __restrict__ src0, float * __restrict__ dst0,
+        const int32_t * __restrict__ sidx0, const int64_t * __restrict__ didx0,
+        int64_t src0_s1, int64_t dst0_s1,
+        const float * __restrict__ src1, float * __restrict__ dst1,
+        const int32_t * __restrict__ sidx1, const int64_t * __restrict__ didx1,
+        int64_t src1_s1, int64_t dst1_s1,
+        int64_t ne0, int64_t n_rows, int n_pairs) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total_per_pair = ne0 * n_rows;
+    if (tid >= total_per_pair * n_pairs) {
+        return;
+    }
+    const int p       = (int) (tid / total_per_pair);
+    const int64_t rem = tid - (int64_t) p * total_per_pair;
+    const int64_t r   = rem / ne0;
+    const int64_t c   = rem - r * ne0;
+    if (p == 0) {
+        dst0[didx0[r] * dst0_s1 + c] = src0[(int64_t) sidx0[r] * src0_s1 + c];
+    } else {
+        dst1[didx1[r] * dst1_s1 + c] = src1[(int64_t) sidx1[r] * src1_s1 + c];
+    }
+}
+
+void ggml_cuda_op_gather_scatter_rows(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * src0, ggml_tensor * dst0,
+        const ggml_tensor * sidx0, const ggml_tensor * didx0,
+        const ggml_tensor * src1, ggml_tensor * dst1,
+        const ggml_tensor * sidx1, const ggml_tensor * didx1) {
+    const int64_t ne0    = src0->ne[0];
+    const int64_t n_rows = sidx0->ne[0];
+    const int n_pairs    = (src1 != nullptr) ? 2 : 1;
+    const int64_t total  = ne0 * n_rows * n_pairs;
+    const int bs = 256;
+    const dim3 grid((unsigned int) ((total + bs - 1) / bs), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(gather_scatter_rows_f32, lp,
+            (const float *) src0->data, (float *) dst0->data,
+            (const int32_t *) sidx0->data, (const int64_t *) didx0->data,
+            (int64_t) (src0->nb[1] / sizeof(float)), (int64_t) (dst0->nb[1] / sizeof(float)),
+            src1 ? (const float *) src1->data : nullptr, dst1 ? (float *) dst1->data : nullptr,
+            sidx1 ? (const int32_t *) sidx1->data : nullptr, didx1 ? (const int64_t *) didx1->data : nullptr,
+            src1 ? (int64_t) (src1->nb[1] / sizeof(float)) : 0, dst1 ? (int64_t) (dst1->nb[1] / sizeof(float)) : 0,
+            ne0, n_rows, n_pairs);
+}
+
+static __global__ void get_rows_add_f32(
+        const float * __restrict__ table, const int32_t * __restrict__ idxs,
+        const float * __restrict__ other, float * __restrict__ dst,
+        int64_t ne0, int64_t n_rows, int64_t tbl_s1) {
+    const int64_t tid = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (tid >= ne0 * n_rows) {
+        return;
+    }
+    const int64_t r = tid / ne0;
+    const int64_t c = tid - r * ne0;
+    dst[tid] = other[tid] + table[(int64_t) idxs[r] * tbl_s1 + c];
+}
+
+void ggml_cuda_op_get_rows_add(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * table, const ggml_tensor * idxs,
+        const ggml_tensor * other, ggml_tensor * dst) {
+    const int64_t ne0    = dst->ne[0];
+    const int64_t n_rows = dst->ne[1];
+    const int64_t total  = ne0 * n_rows;
+    const int bs = 256;
+    const dim3 grid((unsigned int) ((total + bs - 1) / bs), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(get_rows_add_f32, lp,
+            (const float *) table->data, (const int32_t *) idxs->data,
+            (const float *) other->data, (float *) dst->data,
+            ne0, n_rows, (int64_t) (table->nb[1] / sizeof(float)));
+}
