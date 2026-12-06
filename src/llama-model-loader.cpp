@@ -1533,7 +1533,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         return c ? atoi(c + 1) : INT_MAX;
     }();
     if (router_q_mode > 0 && tn.tensor == LLM_TENSOR_FFN_GATE_INP && tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
-            t_meta.type == GGML_TYPE_F32) {
+            (t_meta.type == GGML_TYPE_F32 || t_meta.type == GGML_TYPE_BF16)) {
         const ggml_type rqt = (router_q_mode == 2 && tn.bid >= router_q_lo && tn.bid <= router_q_hi) ? GGML_TYPE_Q4_K : GGML_TYPE_Q8_0;
         if (t_meta.ne[0] % ggml_blck_size(rqt) == 0) {
             t_meta.type  = rqt;
@@ -1588,8 +1588,12 @@ struct ggml_tensor * llama_model_loader::create_tensor(
     if (dense_mid_quant != GGML_TYPE_COUNT && tn.bid >= dense_mid_lo && tn.bid <= dense_mid_hi &&
             tn.suffix && strcmp(tn.suffix, "weight") == 0 &&
             (tn.tensor == LLM_TENSOR_ATTN_QKV || tn.tensor == LLM_TENSOR_ATTN_GATE || tn.tensor == LLM_TENSOR_ATTN_Q ||
+             tn.tensor == LLM_TENSOR_ATTN_Q_A || tn.tensor == LLM_TENSOR_ATTN_Q_B ||
+             tn.tensor == LLM_TENSOR_ATTN_KV || tn.tensor == LLM_TENSOR_ATTN_COMPRESSOR_WKV ||
+             tn.tensor == LLM_TENSOR_ATTN_COMPRESSOR_WGATE || tn.tensor == LLM_TENSOR_INDEXER_ATTN_Q_B ||
              (!dense_mid_inproj && (tn.tensor == LLM_TENSOR_SSM_BETA_ALPHA || tn.tensor == LLM_TENSOR_ATTN_K || tn.tensor == LLM_TENSOR_ATTN_V ||
-              (!dense_mid_noout && (tn.tensor == LLM_TENSOR_SSM_OUT || tn.tensor == LLM_TENSOR_ATTN_OUT))))) &&
+              (!dense_mid_noout && (tn.tensor == LLM_TENSOR_SSM_OUT || tn.tensor == LLM_TENSOR_ATTN_OUT ||
+                                    tn.tensor == LLM_TENSOR_ATTN_OUT_A || tn.tensor == LLM_TENSOR_ATTN_OUT_B))))) &&
             (t_meta.type == GGML_TYPE_Q4_K || t_meta.type == GGML_TYPE_Q5_K || t_meta.type == GGML_TYPE_Q6_K || t_meta.type == GGML_TYPE_Q8_0) &&
             t_meta.type != dense_mid_quant &&
             (t_meta.ne[0] % ggml_blck_size(dense_mid_quant) == 0)) {
