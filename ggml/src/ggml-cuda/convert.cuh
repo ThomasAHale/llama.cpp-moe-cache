@@ -98,7 +98,11 @@ template<typename dst_t, typename src_t>
 static __device__ __forceinline__ void store_q8_1_float4(block_q8_1 * __restrict__ q8_1_row, const int i, const float4 v) {
     const int lane8 = i & 7;
     const int ib    = i >> 3;
+#ifdef GGML_USE_HIP
+    const uint64_t mask8 = 0xffULL << (threadIdx.x & 56);
+#else
     const unsigned mask8 = 0xffu << (threadIdx.x & 24);
+#endif
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
     amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, 4, 8));
     amax = fmaxf(amax, __shfl_xor_sync(mask8, amax, 2, 8));
