@@ -222,7 +222,7 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const bool same_or_mixed = (weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1]) ||
                                ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K) && shared_weight->type == GGML_TYPE_Q4_K) ||
                                ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K) &&
-                                shared_weight->type == GGML_TYPE_Q6_K) ||
+                                (shared_weight->type == GGML_TYPE_Q5_K || shared_weight->type == GGML_TYPE_Q6_K)) ||
                                ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K || weight->type == GGML_TYPE_MXFP4) &&
                                 shared_weight->type == GGML_TYPE_Q8_0);
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
@@ -329,7 +329,10 @@ static bool ggml_cuda_should_fuse_rope_set_rows(const ggml_tensor * rope,
     const bool q8_0_ok = allow_q8_0 && WARP_SIZE == QK8_0 && set_rows->type == GGML_TYPE_Q8_0 &&
                          rope->type == GGML_TYPE_F32 && (rope->ne[0] % QK8_0 == 0) && rope->ne[0] <= 1024 &&
                          (set_rows->nb[1] % sizeof(block_q8_0) == 0);
-    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16 && !q8_0_ok) {
+    const bool q4_0_ok = allow_q8_0 && WARP_SIZE == QK4_0 && set_rows->type == GGML_TYPE_Q4_0 &&
+                         rope->type == GGML_TYPE_F32 && (rope->ne[0] % QK4_0 == 0) && rope->ne[0] <= 1024 &&
+                         (set_rows->nb[1] % sizeof(block_q4_0) == 0);
+    if (set_rows->type != GGML_TYPE_F32 && set_rows->type != GGML_TYPE_F16 && set_rows->type != GGML_TYPE_BF16 && !q8_0_ok && !q4_0_ok) {
         return false;
     }
 
@@ -1116,7 +1119,7 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
 
         if (ggml_check_edges(cgraph, node_idx, {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}, {4, 0, 3}}) &&
             ggml_cuda_should_fuse_rms_norm_mul_rope(rms_norm, mul, rope) &&
-            (((const int32_t *) rope->op_params)[15] == 0 || set_rows->type != GGML_TYPE_Q8_0) &&
+            (((const int32_t *) rope->op_params)[15] == 0 || (set_rows->type != GGML_TYPE_Q8_0 && set_rows->type != GGML_TYPE_Q4_0)) &&
             ggml_cuda_should_fuse_rope_set_rows(rope, view, set_rows, /*allow_q8_0=*/ true)) {
             int out_nodes[] = { node_idx + 4 };
             return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, (int)ops.size(), out_nodes, 1);
@@ -2860,7 +2863,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             sx != node && sx->view_src != node &&
             ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
              ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
-             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
+             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && (sw->type == GGML_TYPE_Q5_K || sw->type == GGML_TYPE_Q6_K)) ||
              ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K || rw->type == GGML_TYPE_MXFP4) && sw->type == GGML_TYPE_Q8_0)) &&
             sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
             ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
@@ -4448,7 +4451,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 if (sw->ne[0] == rw->ne[0] && s->src[1]->ne[0] == r->src[1]->ne[0] &&
                     ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
                      ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
-                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
+                     ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && (sw->type == GGML_TYPE_Q5_K || sw->type == GGML_TYPE_Q6_K)) ||
                      ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K || rw->type == GGML_TYPE_MXFP4) && sw->type == GGML_TYPE_Q8_0))) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
