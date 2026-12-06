@@ -2355,22 +2355,6 @@ private:
                 });
             }
         } else {
-            if (slot.smpl_use_backend && n_probs_request == 1 && llama_get_sampled_token_ith(ctx_tgt, idx) == result.tok) {
-                llama_token top1_id = LLAMA_TOKEN_NULL;
-                float top1_prob = 0.0f;
-                const float pre_p = llama_get_sampled_pre_prob_ith(ctx_tgt, idx, &top1_id, &top1_prob);
-                if (pre_p >= 0.0f) {
-                    result.prob = pre_p;
-                    if (top1_id != LLAMA_TOKEN_NULL) {
-                        result.probs.push_back({
-                            top1_id,
-                            common_token_to_piece(ctx_tgt, top1_id, special),
-                            top1_prob
-                        });
-                    }
-                    return;
-                }
-            }
             const float * sl = llama_get_sampled_logits_ith(ctx_tgt, idx);
             const float * logits = sl != nullptr ? sl : llama_get_logits_ith(ctx_tgt, idx);
             const llama_token * sampled_ids = sl != nullptr ? llama_get_sampled_candidates_ith(ctx_tgt, idx) : nullptr;
@@ -4815,69 +4799,7 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
-        static const float adapt_edge_pmin = [] {
-            const char * v = getenv("LLAMA_ADAPTIVE_EDGE_PMIN");
-            return (v && *v) ? (float) atof(v) : 0.0f;
-        }();
-        llama_seq_id adapt_sid = -1;
-        if (adapt_edge_pmin > 0.0f && off == 0 && batch.view.size() == 1 && has_output &&
-            llama_n_seq_max(ctx_tgt) > params_base.n_parallel) {
-            for (const auto & slot : slots) {
-                if (slot.is_processing() && slot.i_batch == 0 && slot.spec_draft.empty() && !slot.smpl_use_backend) {
-                    adapt_sid = slot.id;
-                    break;
-                }
-            }
-        }
-        if (adapt_sid >= 0) {
-            auto * mem = llama_get_memory(ctx_tgt);
-            const llama_seq_id sid = adapt_sid;
-            const llama_seq_id sbak = (llama_seq_id) (llama_n_seq_max(ctx_tgt) - 1);
-            llama_memory_seq_rm(mem, sbak, -1, -1);
-            llama_memory_seq_cp(mem, sid, sbak, -1, -1);
-            llama_set_draft_mode(ctx_tgt, true);
-            ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-            if (ret == 0) {
-                llama_synchronize(ctx_tgt);
-            }
-            llama_set_draft_mode(ctx_tgt, false);
-
-            bool easy_tok = false;
-            if (ret == 0) {
-                const float * logits = llama_get_logits_ith(ctx_tgt, 0);
-                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model_tgt));
-                if (logits && nv > 1) {
-                    float b1 = logits[0], b2 = -1e30f;
-                    for (int32_t v = 1; v < nv; ++v) {
-                        const float x = logits[v];
-                        if (x > b1) { b2 = b1; b1 = x; }
-                        else if (x > b2) { b2 = x; }
-                    }
-                    const float p_approx = 1.0f / (1.0f + std::exp(b2 - b1));
-                    easy_tok = (p_approx >= adapt_edge_pmin);
-                }
-            }
-            static uint64_t adapt_easy_n = 0, adapt_hard_n = 0;
-            if (easy_tok) {
-                adapt_easy_n++;
-                llama_memory_seq_rm(mem, sbak, -1, -1);
-            } else {
-                adapt_hard_n++;
-                // Hard/uncertain token: restore exact pre-token KV+GDN state (0-byte CoW) and re-run exact EDGE=2,6
-                llama_memory_seq_rm(mem, sid, -1, -1);
-                llama_memory_seq_cp(mem, sbak, sid, -1, -1);
-                llama_memory_seq_rm(mem, sbak, -1, -1);
-                ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
-                if (ret == 0) {
-                    llama_synchronize(ctx_tgt);
-                }
-            }
-            if (((adapt_easy_n + adapt_hard_n) % 200) == 0) {
-                SRV_INF("adaptive-edge: easy=%llu hard=%llu (%.1f%% easy)\n",
-                    (unsigned long long) adapt_easy_n, (unsigned long long) adapt_hard_n,
-                    100.0 * (double) adapt_easy_n / (double) (adapt_easy_n + adapt_hard_n));
-            }
-        } else {
+        {
             static uint32_t decode_yield_ctr = 0;
             if (batch.view.size() > 8 || (++decode_yield_ctr & 15) == 0) {
                 queue_tasks.yield_to_queue([&]() {
