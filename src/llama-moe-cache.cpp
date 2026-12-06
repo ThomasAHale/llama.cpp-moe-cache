@@ -891,6 +891,8 @@ struct llama_moe_cache::impl {
         bool pinned_full = false; // 100% lossless full-resident pinned layers (0 splits, 0 misses)
         bool tid_preresolve = false; // host-side pre-launch tid2eid resolution (0 splits, 100% lossless, dynamic LRU)
         bool tid_preresolved_active = false; // true for current ubatch when all tid2eid experts are resident in VRAM
+        std::vector<uint8_t> tid_ram_buf; // RAM-pinned native experts for tid_preresolve layers (0 SSD reads)
+        std::vector<size_t>  tid_ram_off; // byte offset per (layer_idx_in_group * n_experts_per_layer + ip)
         moe_cache_lru lru;
         // Zero-graph-flip shadow-logit async refresh bank: [n_expert, n_sg] F32 on device
         ggml_tensor * sg_logits_bank = nullptr;
@@ -2347,13 +2349,26 @@ struct llama_moe_cache::impl {
                 if (d.host_bytes == 0) { continue; }
                 size_t rem_budget = (size_t) ((double) size * d.split / split_sum);
                 std::vector<bool> done(groups.size(), false);
-                // Pass -2: reserve pre-pinned tier-4 hash-routed groups first
+                // Pass -2: reserve pre-pinned tier-4 hash-routed groups (and capped tid_preresolve VRAM hot caches) first
+                const int32_t tid_slots_env = [] {
+                    const char * v = getenv("LLAMA_MOE_CACHE_TID_SLOTS");
+                    return v && *v ? std::max(0, atoi(v)) : 192;
+                }();
                 for (size_t gi = 0; gi < groups.size(); ++gi) {
                     if (groups[gi].id == (int32_t) di && groups[gi].pinned_full) {
                         const int32_t max_slots = (int32_t) groups[gi].layers.size() * (int32_t) groups[gi].ref[0]->ne[2];
                         const size_t full_sz = alloc_size(groups[gi], max_slots);
                         group_slots[gi] = max_slots;
                         rem_budget = (rem_budget > full_sz) ? (rem_budget - full_sz) : 0;
+                        done[gi] = true;
+                    } else if (groups[gi].id == (int32_t) di && groups[gi].tid_preresolve && tid_slots_env > 0) {
+                        const int32_t max_slots = (int32_t) groups[gi].layers.size() * (int32_t) groups[gi].ref[0]->ne[2];
+                        const int32_t min_slots = (int32_t) groups[gi].layers.size() * std::max<int32_t>(n_expert_used, 1) * 4;
+                        int32_t s = std::clamp(tid_slots_env, std::min(min_slots, max_slots), max_slots);
+                        while (s > min_slots && alloc_size(groups[gi], s) > rem_budget) { --s; }
+                        const size_t sz = alloc_size(groups[gi], s);
+                        group_slots[gi] = s;
+                        rem_budget = (rem_budget > sz) ? (rem_budget - sz) : 0;
                         done[gi] = true;
                     }
                 }
@@ -2952,6 +2967,45 @@ struct llama_moe_cache::impl {
                     g.lru.n_filled = slot;
                     LLAMA_LOG_INFO("llama_moe_cache: pinned %zu layers (%d slots) 100%% resident in VRAM (0 splits, lossless)\n",
                         g.layers.size(), slot);
+                } else if (g.tid_preresolve && g.n_slots > 0) {
+                    const bool tid_ram_en = [] {
+                        const char * v = getenv("LLAMA_MOE_CACHE_TID_RAM");
+                        return !v || !*v || atoi(v) != 0;
+                    }();
+                    if (tid_ram_en) {
+                        size_t total_ram = 0;
+                        bool type_match = true;
+                        for (int32_t il : g.layers) {
+                            const layer & l = layers[il];
+                            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                if (g.banks[ip]->type != l.experts[ip]->type) { type_match = false; break; }
+                                total_ram += ggml_nbytes(l.experts[ip]);
+                            }
+                            if (!type_match) { break; }
+                        }
+                        if (type_match && total_ram > 0 && total_ram <= (12ULL << 30)) {
+                            g.tid_ram_buf.resize(total_ram);
+                            g.tid_ram_off.clear();
+                            size_t off = 0;
+                            llama_memory_ranges evict_mr;
+                            for (int32_t il : g.layers) {
+                                const layer & l = layers[il];
+                                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                                    const ggml_tensor * w = l.experts[ip];
+                                    const size_t nb = ggml_nbytes(w);
+                                    g.tid_ram_off.push_back(off);
+                                    std::memcpy(g.tid_ram_buf.data() + off, w->data, nb);
+                                    evict_mr.push_back({ (const uint8_t *) w->data, nb });
+                                    off += nb;
+                                }
+                            }
+                            if (!evict_mr.empty() && evict_enabled) {
+                                llama_evict(evict_mr);
+                            }
+                            LLAMA_LOG_INFO("llama_moe_cache: pinned %zu hash layers (%.2f GiB) in host RAM + %d VRAM hot slots (0 splits, 0 SSD reads)\n",
+                                g.layers.size(), (double) total_ram / (double) (1ULL << 30), g.n_slots);
+                        }
+                    }
                 }
             }
         }
@@ -3182,10 +3236,12 @@ struct llama_moe_cache::impl {
                 continue;
             }
             ggml_backend_t dev_backend = devices[g.id].backend;
-            const bool use_dio = (reader != nullptr && reader->ok);
+            const bool use_ram = !g.tid_ram_buf.empty();
+            const bool use_dio = !use_ram && (reader != nullptr && reader->ok);
             uploads.clear();
             bool all_planned = true;
-            for (int32_t il : g.layers) {
+            for (size_t li = 0; li < g.layers.size(); ++li) {
+                const int32_t il = g.layers[li];
                 layer & l = layers[il];
                 layer_ids.resize((size_t) n_tokens * (size_t) l.tid2eid_k);
                 for (int64_t t = 0; t < n_tokens; ++t) {
@@ -3205,12 +3261,15 @@ struct llama_moe_cache::impl {
                         const ggml_tensor * w = l.experts[ip];
                         ggml_tensor * bank = g.banks[ip];
                         const size_t expert_size = w->nb[2];
+                        const uint8_t * base_ptr = use_ram
+                            ? (g.tid_ram_buf.data() + g.tid_ram_off[li * l.experts.size() + ip])
+                            : (const uint8_t *) w->data;
                         for (size_t i = 0; i < fills.size();) {
                             size_t n = 1;
                             while (i + n < fills.size() && fills[i + n].expert == fills[i].expert + (int32_t) n && fills[i + n].slot == fills[i].slot + (int32_t) n) {
                                 n++;
                             }
-                            const uint8_t * src = (const uint8_t *) w->data + (size_t) fills[i].expert * expert_size;
+                            const uint8_t * src = base_ptr + (size_t) fills[i].expert * expert_size;
                             if (use_dio) {
                                 uploads.push_back({ bank, (size_t) fills[i].slot * expert_size, src, n * expert_size });
                             } else {
