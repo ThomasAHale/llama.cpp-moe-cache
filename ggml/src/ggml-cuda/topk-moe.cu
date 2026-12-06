@@ -767,20 +767,28 @@ static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __rest
     float v0 = ggml_ldcg(&logits[e0]); if (__isnanf(v0)) { v0 = -INFINITY; }
     float v1 = ggml_ldcg(&logits[e1]); if (__isnanf(v1)) { v1 = -INFINITY; }
 
-    float tmax = warp_reduce_max<32>(fmaxf(v0, v1));
-    if (lane == 0) { s_val[0][warp] = tmax; }
-    __syncthreads();
-    const float bmax = fmaxf(fmaxf(s_val[0][0], s_val[0][1]), fmaxf(s_val[0][2], s_val[0][3]));
+    if (config.use_sqrt_softplus) {
+        v0 = sqrtf(v0 > 20.0f ? v0 : log1pf(expf(v0)));
+        v1 = sqrtf(v1 > 20.0f ? v1 : log1pf(expf(v1)));
+    } else if (config.use_sigmoid) {
+        v0 = 1.0f / (1.0f + expf(-v0));
+        v1 = 1.0f / (1.0f + expf(-v1));
+    } else {
+        float tmax = warp_reduce_max<32>(fmaxf(v0, v1));
+        if (lane == 0) { s_val[0][warp] = tmax; }
+        __syncthreads();
+        const float bmax = fmaxf(fmaxf(s_val[0][0], s_val[0][1]), fmaxf(s_val[0][2], s_val[0][3]));
 
-    v0 = expf(v0 - bmax);
-    v1 = expf(v1 - bmax);
+        v0 = expf(v0 - bmax);
+        v1 = expf(v1 - bmax);
 
-    float tsum = warp_reduce_sum<32>(v0 + v1);
-    if (lane == 0) { s_val[1][warp] = tsum; }
-    __syncthreads();
-    const float sum_all = s_val[1][0] + s_val[1][1] + s_val[1][2] + s_val[1][3];
-    const float inv_sum = (sum_all > 0.0f) ? (1.0f / sum_all) : 0.0f;
-    v0 *= inv_sum; v1 *= inv_sum;
+        float tsum = warp_reduce_sum<32>(v0 + v1);
+        if (lane == 0) { s_val[1][warp] = tsum; }
+        __syncthreads();
+        const float sum_all = s_val[1][0] + s_val[1][1] + s_val[1][2] + s_val[1][3];
+        const float inv_sum = (sum_all > 0.0f) ? (1.0f / sum_all) : 0.0f;
+        v0 *= inv_sum; v1 *= inv_sum;
+    }
     if (__isnanf(v0)) { v0 = 0.0f; }
     if (__isnanf(v1)) { v1 = 0.0f; }
 

@@ -2593,7 +2593,10 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // add experts selection bias - introduced in DeepSeek V3
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
-    if (exp_probs_b != nullptr) {
+    const bool rb_folds_exp_b = (selected_experts_in == nullptr && moe_cache != nullptr && il >= 0 &&
+            moe_cache->is_supergraph(il) && n_tokens <= moe_cache->supergraph_max_tok() &&
+            moe_cache->route_bias_includes_exp_b(il, exp_probs_b));
+    if (exp_probs_b != nullptr && !rb_folds_exp_b) {
         selection_probs = ggml_add(ctx0, probs, exp_probs_b);
         cb(selection_probs, "ffn_moe_probs_biased", il);
     }

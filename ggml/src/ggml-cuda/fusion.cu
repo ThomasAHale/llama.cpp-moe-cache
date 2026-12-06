@@ -2405,17 +2405,25 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         const bool has_cpy = has_cpy_view || has_cpy_direct;
         const int  cpy_idx = has_cpy_view ? i + 2 : (has_cpy_direct ? i + 1 : -1);
         const int  sm_idx  = has_cpy_view ? i + 3 : (has_cpy_direct ? i + 2 : i + 1);
-        if (sm_idx < cgraph->n_nodes && cgraph->nodes[sm_idx]->op == GGML_OP_SOFT_MAX &&
+        if (sm_idx < cgraph->n_nodes &&
+                (cgraph->nodes[sm_idx]->op == GGML_OP_SOFT_MAX || cgraph->nodes[sm_idx]->op == GGML_OP_UNARY) &&
                 cgraph->nodes[sm_idx]->src[0] == node) {
             ggml_cuda_topk_moe_args args;
             if (ggml_cuda_topk_moe_fusion(cgraph, sm_idx, args) &&
-                    !args.delayed_softmax && !args.sigmoid && !args.sqrt_softplus && args.n_groups <= 0) {
+                    !args.delayed_softmax && args.n_groups <= 0 &&
+                    ((!args.sigmoid && !args.sqrt_softplus) || node->src[0]->ne[1] == 256)) {
                 std::vector<ggml_op> ops_all;
-                ops_all.reserve(21);
+                ops_all.reserve(22);
                 ops_all.push_back(GGML_OP_MUL_MAT);
                 if (has_cpy_view) { ops_all.push_back(GGML_OP_VIEW); }
                 if (has_cpy)      { ops_all.push_back(GGML_OP_CPY); }
-                ops_all.push_back(GGML_OP_SOFT_MAX);
+                if (args.sigmoid) {
+                    ops_all.push_back(GGML_OP_UNARY);
+                } else if (args.sqrt_softplus) {
+                    ops_all.insert(ops_all.end(), { GGML_OP_UNARY, GGML_OP_SQRT });
+                } else {
+                    ops_all.push_back(GGML_OP_SOFT_MAX);
+                }
                 ops_all.push_back(GGML_OP_RESHAPE);
                 const ggml_tensor * bias  = nullptr;
                 const ggml_tensor * denom = nullptr;

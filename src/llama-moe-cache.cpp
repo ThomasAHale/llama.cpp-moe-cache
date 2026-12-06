@@ -833,6 +833,8 @@ struct llama_moe_cache::impl {
         ggml_tensor * pred_ids = nullptr;   // i31: [k_la, n_tokens] predicted experts for layer il + 1
         ggml_tensor * route_bias = nullptr; // [n_expert] F32 GPU tensor for Deterministic Cache-Aware Routing
         std::vector<float> route_bias_host;
+        const ggml_tensor * exp_probs_b_src = nullptr; // folded into route_bias for SG layers to preserve single-ADD topk_moe fusion
+        std::vector<float> exp_probs_b_host;
         float * route_bias_ptr = nullptr;   // points into pinned sg_ctrl_pinned when available, else route_bias_host.data()
         ggml_tensor * route_bias_sg = nullptr; // [n_expert] F32 GPU {0,-1} mask for edge layers in self-spec draft_mode
         std::vector<float> route_bias_sg_host;
@@ -1851,6 +1853,9 @@ struct llama_moe_cache::impl {
                 } else if (il >= supergraph_edge_lo && il < nl - supergraph_edge_hi) {
                     sg_mask[il] = 1;
                 }
+                if (model.layers[il].ffn_gate_tid2eid != nullptr) {
+                    sg_mask[il] = 0; // hash-routed layers bypass route_bias
+                }
             }
             if (supergraph_protect_gqa > 0) {
                 int32_t rem = supergraph_protect_gqa;
@@ -2505,12 +2510,20 @@ struct llama_moe_cache::impl {
                 if (route_bias_alpha > 0.0f || sg) {
                     l.route_bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
                     ggml_format_name(l.route_bias, "moe_cache.route_bias-%d", il);
-                    l.route_bias_host.assign((size_t) g.ref[0]->ne[2], sg ? -1.0f : 1.0f);
+                    l.route_bias_host.assign((size_t) g.ref[0]->ne[2], sg ? -1e6f : 1.0f);
+                    if (sg && !no_alloc && model.layers[il].ffn_exp_probs_b != nullptr &&
+                        model.layers[il].ffn_exp_probs_b->type == GGML_TYPE_F32 &&
+                        model.layers[il].ffn_exp_probs_b->ne[0] == g.ref[0]->ne[2] &&
+                        ggml_is_contiguous(model.layers[il].ffn_exp_probs_b)) {
+                        l.exp_probs_b_src = model.layers[il].ffn_exp_probs_b;
+                        l.exp_probs_b_host.resize((size_t) g.ref[0]->ne[2]);
+                        ggml_backend_tensor_get(l.exp_probs_b_src, l.exp_probs_b_host.data(), 0, ggml_nbytes(l.exp_probs_b_src));
+                    }
                 }
                 if (edge_draft) {
                     l.route_bias_sg = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, g.ref[0]->ne[2]);
                     ggml_format_name(l.route_bias_sg, "moe_cache.route_bias_sg-%d", il);
-                    l.route_bias_sg_host.assign((size_t) g.ref[0]->ne[2], -1.0f);
+                    l.route_bias_sg_host.assign((size_t) g.ref[0]->ne[2], -1e6f);
                 }
                 const bool full_res_g_il = g.pinned_full || (g.n_slots >= (int32_t) g.layers.size() * (int32_t) g.ref[0]->ne[2]);
                 if (sg || edge_draft || full_res_g_il) {
@@ -2850,12 +2863,13 @@ struct llama_moe_cache::impl {
         const bool sg = is_supergraph_layer(il);
         if (l.route_bias != nullptr) {
             const float hi = sg ? 0.0f : (1.0f + route_bias_alpha);
-            const float lo = sg ? -1.0f : 1.0f;
+            const float lo = sg ? -1e6f : 1.0f;
+            const bool has_exp_b = sg && l.exp_probs_b_host.size() == ne;
             // Use pageable route_bias_host so cudaMemcpyAsync stages before returning (prevents pinned reuse race)
             float * rb = l.route_bias_host.data();
             bool changed = false;
             for (size_t e = 0; e < ne; ++e) {
-                const float v = slots[e] < g.n_slots ? hi : lo;
+                const float v = slots[e] < g.n_slots ? (has_exp_b ? l.exp_probs_b_host[e] : hi) : lo;
                 if (rb[e] != v) {
                     rb[e] = v;
                     changed = true;
@@ -2868,7 +2882,7 @@ struct llama_moe_cache::impl {
         if (l.route_bias_sg != nullptr) {
             bool sg_changed = false;
             for (size_t e = 0; e < l.route_bias_sg_host.size(); ++e) {
-                const float v = slots[e] < g.n_slots ? 0.0f : -1.0f;
+                const float v = slots[e] < g.n_slots ? 0.0f : -1e6f;
                 if (l.route_bias_sg_host[e] != v) {
                     l.route_bias_sg_host[e] = v;
                     sg_changed = true;
@@ -4112,6 +4126,14 @@ ggml_tensor * llama_moe_cache::route_bias(int32_t il) const {
         return nullptr;
     }
     return pimpl->layers[il].route_bias;
+}
+
+bool llama_moe_cache::route_bias_includes_exp_b(int32_t il, const ggml_tensor * exp_probs_b) const {
+    if (exp_probs_b == nullptr || il < 0 || il >= (int32_t) pimpl->layers.size()) {
+        return false;
+    }
+    const ggml_tensor * rb = route_bias(il);
+    return rb != nullptr && rb == pimpl->layers[il].route_bias && pimpl->layers[il].exp_probs_b_src == exp_probs_b;
 }
 
 bool llama_moe_cache::is_supergraph(int32_t il) const {

@@ -63,6 +63,8 @@ public:
 
     // Deterministic Cache-Aware Routing: [n_expert] F32 GPU tensor (1 + alpha for VRAM hits, 1 for misses; nullptr when off)
     ggml_tensor * route_bias(int32_t il) const;
+    // True if route_bias(il) already folds exp_probs_b for resident experts (avoids double ADD in topk_moe fusion)
+    bool route_bias_includes_exp_b(int32_t il, const ggml_tensor * exp_probs_b) const;
     // Zero-Sync Pure-VRAM Super-Graph: true if layer il runs zero-sync on GPU for n_tokens <= supergraph_max_tok()
     bool is_supergraph(int32_t il) const;
     bool is_full_resident(int32_t il) const;
