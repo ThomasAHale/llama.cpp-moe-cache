@@ -1573,8 +1573,8 @@ struct ggml_backend_cuda_context {
         if (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone) {
             return nullptr;
         }
-        CUDA_CHECK(cudaMalloc(&ptr, sizeof(uint32_t)));
-        CUDA_CHECK(cudaMemsetAsync(ptr, 0, sizeof(uint32_t), stream));
+        CUDA_CHECK(cudaMalloc(&ptr, 8 * sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemsetAsync(ptr, 0, 8 * sizeof(uint32_t), stream));
         return ptr;
     }
 

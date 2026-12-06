@@ -1936,7 +1936,7 @@ static __global__ void mul_mat_vec_q_moe(
         const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion,
         float * dst_ptr,
         const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t nrows_x,
-        const uint32_t stride_row_x, const uint32_t stride_col_y, uint32_t stride_col_dst,
+        const uint32_t stride_row_x, uint32_t stride_col_y, uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride) {
     const void    * GGML_CUDA_RESTRICT vx  = vx_ptr;
@@ -1951,11 +1951,15 @@ static __global__ void mul_mat_vec_q_moe(
 
     constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
 
-    const bool shared_expert = has_fusion && fusion.shared_up && blockIdx.y == gridDim.y - 1;
+    const bool shared_expert = fusion.shared_up != nullptr && blockIdx.y == gridDim.y - 1;
     if (shared_expert) {
         vx = fusion.shared_up;
         dst = fusion.shared_dst;
         stride_col_dst = fusion.shared_stride_col_dst;
+        if (fusion.shared_vy) {
+            vy = fusion.shared_vy;
+            stride_col_y = ncols_x / QK8_1;
+        }
     }
 
     // fuse gate, bias, scales, and glu_op into the up projection
@@ -2014,7 +2018,73 @@ static __global__ void mul_mat_vec_q_moe(
     float tmp[c_rows_per_block] = {0.0f};
     float tmp_gate[c_rows_per_block] = {0.0f};
 
-    for (int kbx = threadIdx.x / (qi/vdr); kbx < blocks_per_row_x; kbx += blocks_per_iter) {
+    bool mixed_shared_done = false;
+    if constexpr (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q6_K) {
+        if (shared_expert && fusion.shared_q8_0) {
+            constexpr int qi8 = QI8_0;
+            constexpr int vdr8 = VDR_Q8_0_Q8_1_MMVQ;
+            constexpr int blocks_per_iter8 = vdr8 * warp_size / qi8;
+            const int blocks_per_row8 = ncols_x / QK8_0;
+            const int kbx_off8 = row0 * blocks_per_row8;
+            for (int kbx = threadIdx.x / (qi8 / vdr8); kbx < blocks_per_row8; kbx += blocks_per_iter8) {
+                const int kqs = vdr8 * (threadIdx.x % (qi8 / vdr8));
+#pragma unroll
+                for (int i = 0; i < c_rows_per_block; ++i) {
+                    tmp[i] += vec_dot_q8_0_q8_1(vx, &y[kbx], kbx_off8 + i*blocks_per_row8 + kbx, kqs);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[i] += vec_dot_q8_0_q8_1(vgate, &y[kbx], kbx_off8 + i*blocks_per_row8 + kbx, kqs);
+                        }
+                    }
+                }
+            }
+            mixed_shared_done = true;
+        }
+    }
+    if constexpr (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K) {
+        if (!mixed_shared_done && shared_expert && fusion.shared_q6_k) {
+            constexpr int qi6 = QI6_K;
+            constexpr int vdr6 = VDR_Q6_K_Q8_1_MMVQ;
+            constexpr int blocks_per_iter6 = vdr6 * warp_size / qi6;
+            for (int kbx = threadIdx.x / (qi6 / vdr6); kbx < blocks_per_row_x; kbx += blocks_per_iter6) {
+                const int kby = kbx * (QK_K / QK8_1);
+                const int kqs = vdr6 * (threadIdx.x % (qi6 / vdr6));
+#pragma unroll
+                for (int i = 0; i < c_rows_per_block; ++i) {
+                    tmp[i] += vec_dot_q6_K_q8_1(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[i] += vec_dot_q6_K_q8_1(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
+                    }
+                }
+            }
+            mixed_shared_done = true;
+        }
+    }
+    if constexpr (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K) {
+        if (!mixed_shared_done && shared_expert && fusion.shared_q4_k) {
+            constexpr int qi4 = QI4_K;
+            constexpr int vdr4 = VDR_Q4_K_Q8_1_MMVQ;
+            constexpr int blocks_per_iter4 = vdr4 * warp_size / qi4;
+            for (int kbx = threadIdx.x / (qi4 / vdr4); kbx < blocks_per_row_x; kbx += blocks_per_iter4) {
+                const int kby = kbx * (QK_K / QK8_1);
+                const int kqs = vdr4 * (threadIdx.x % (qi4 / vdr4));
+#pragma unroll
+                for (int i = 0; i < c_rows_per_block; ++i) {
+                    tmp[i] += vec_dot_q4_K_q8_1(vx, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                    if constexpr (has_fusion) {
+                        if (use_gate) {
+                            tmp_gate[i] += vec_dot_q4_K_q8_1(vgate, &y[kby], kbx_offset + i*stride_row_x + kbx, kqs);
+                        }
+                    }
+                }
+            }
+            mixed_shared_done = true;
+        }
+    }
+
+    for (int kbx = threadIdx.x / (qi/vdr); !mixed_shared_done && kbx < blocks_per_row_x; kbx += blocks_per_iter) {
         const int kby = kbx * (qk/QK8_1);
         const int kqs = vdr * (threadIdx.x % (qi/vdr));
 
@@ -2684,8 +2754,8 @@ void ggml_cuda_mul_mat_vec_q(
                 GGML_ASSERT(ggml_is_contiguous(fusion->shared_gate));
                 fusion_local.shared_gate = fusion->shared_gate->data;
             } else {
-                GGML_ASSERT(fusion->shared_src1 && ne2 == 1 && fusion->shared_src1->type == src1->type);
-                GGML_ASSERT(fusion->shared_src1->ne[0] == ne10 && fusion->shared_src1->ne[1] == 1 && fusion->shared_src1->ne[2] == 1 && fusion->shared_src1->ne[3] == 1);
+                GGML_ASSERT(fusion->shared_src1 && ne2 >= 1 && ne2 <= 4 && fusion->shared_src1->type == src1->type);
+                GGML_ASSERT(fusion->shared_src1->ne[0] == ne10 && fusion->shared_src1->ne[1] == ne2 && fusion->shared_src1->ne[2] == 1 && fusion->shared_src1->ne[3] == 1);
             }
             fusion_local.shared_up  = fusion->shared_up->data;
             fusion_local.shared_dst = (float *) fusion->shared_dst->data;
@@ -2846,7 +2916,8 @@ void ggml_cuda_mul_mat_vec_q(
     ggml_cuda_pool_alloc<char> shared_q8_1_pool;
     if (fusion && fusion->shared_src1) {
         const ggml_tensor * s1 = fusion->shared_src1;
-        const size_t sh_q8_nbytes = (size_t) ne10_padded * sizeof(block_q8_1) / QK8_1;
+        const int64_t sh_ne11 = s1->ne[1];
+        const size_t sh_q8_nbytes = (size_t) sh_ne11 * (size_t) ne10_padded * sizeof(block_q8_1) / QK8_1;
         const int64_t sh_s11 = s1->nb[1] / ts_src1;
         const int64_t sh_s12 = s1->nb[2] / ts_src1;
         const int64_t sh_s13 = s1->nb[3] / ts_src1;
@@ -2855,7 +2926,7 @@ void ggml_cuda_mul_mat_vec_q(
             const auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][k];
             if (cache.valid && cache.buf != nullptr && cache.buf_size >= sh_q8_nbytes &&
                 cache.src_data == s1->data && cache.src_type == s1->type &&
-                cache.ne10 == ne10 && cache.ne11 == 1 && cache.ne12 == 1 && cache.ne13 == 1 &&
+                cache.ne10 == ne10 && cache.ne11 == sh_ne11 && cache.ne12 == 1 && cache.ne13 == 1 &&
                 cache.s11 == sh_s11 && cache.s12 == sh_s12 && cache.s13 == sh_s13 &&
                 cache.ne10_padded == ne10_padded) {
                 sh_hit = k;
@@ -2868,18 +2939,18 @@ void ggml_cuda_mul_mat_vec_q(
             const int sh_slot = ctx.pick_q8_1_cache_slot(s1->data, src1_cache_slot);
             void * sh_buf = ggml_is_contiguous(s1) ? ctx.ensure_q8_1_cache_buf(sh_q8_nbytes, stream, sh_slot) : nullptr;
             if (sh_buf != nullptr) {
-                quantize_row_q8_1_cuda(s1->data, s1->type, sh_buf, ne10, sh_s11, sh_s12, sh_s13, ne10_padded, 1, 1, 1, stream);
+                quantize_row_q8_1_cuda(s1->data, s1->type, sh_buf, ne10, sh_s11, sh_s12, sh_s13, ne10_padded, sh_ne11, 1, 1, stream);
                 auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][sh_slot];
                 cache.src_data = s1->data; cache.src_nbytes = ggml_nbytes(s1); cache.src_type = s1->type;
-                cache.ne10 = ne10; cache.ne11 = 1; cache.ne12 = 1; cache.ne13 = 1;
+                cache.ne10 = ne10; cache.ne11 = sh_ne11; cache.ne12 = 1; cache.ne13 = 1;
                 cache.s11 = sh_s11; cache.s12 = sh_s12; cache.s13 = sh_s13;
-                cache.ne10_padded = ne10_padded; cache.flat_ne = (ne10 == ne10_padded) ? ne10 : 0;
+                cache.ne10_padded = ne10_padded; cache.flat_ne = (ne10 == ne10_padded) ? (ne10 * sh_ne11) : 0;
                 cache.valid = true; cache.populated_in_op = false;
                 ctx.q8_1_cache_mru[ctx.curr_stream_no] = sh_slot;
                 fusion_local.shared_vy = sh_buf;
             } else {
                 shared_q8_1_pool.alloc(ctx.pool(), sh_q8_nbytes);
-                quantize_row_q8_1_cuda(s1->data, s1->type, shared_q8_1_pool.get(), ne10, sh_s11, sh_s12, sh_s13, ne10_padded, 1, 1, 1, stream);
+                quantize_row_q8_1_cuda(s1->data, s1->type, shared_q8_1_pool.get(), ne10, sh_s11, sh_s12, sh_s13, ne10_padded, sh_ne11, 1, 1, stream);
                 fusion_local.shared_vy = shared_q8_1_pool.get();
             }
         }

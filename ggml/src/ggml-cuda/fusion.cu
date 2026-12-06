@@ -2539,10 +2539,10 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused MUL_MAT_ID(down_exps) + MUL_MAT(down_shexp) (ncols_dst == 1, matching quant type, keeps has_fusion=false & half-warp K=512)
+    // Fused MUL_MAT_ID(down_exps) + MUL_MAT(down_shexp) (ncols_dst = 1..4, matching or mixed quant type, keeps has_fusion=false)
     if (node->op == GGML_OP_MUL_MAT_ID && !scaled_mm && !cuda_ctx->in_concurrent_event &&
             i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
-            node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[2] >= 1 && node->ne[2] <= 4 && node->ne[3] == 1 &&
             ggml_cuda_should_fuse_mul_mat_vec_q(node) && !ggml_get_src_scale(node, 0) &&
             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 1])) {
         ggml_tensor * shared = cgraph->nodes[i + 1];
@@ -2560,9 +2560,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
              ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) &&
             sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
             ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
-            sx->type == rx->type && sx->ne[0] == rx->ne[0] && sx->ne[1] == 1 && sx->ne[2] == 1 && sx->ne[3] == 1 &&
+            sx->type == rx->type && sx->ne[0] == rx->ne[0] && sx->ne[1] == node->ne[2] && sx->ne[2] == 1 && sx->ne[3] == 1 &&
             shared->type == GGML_TYPE_F32 && ggml_is_contiguous(shared) &&
-            shared->ne[0] == node->ne[0] && shared->ne[1] == 1 && shared->ne[2] == 1 && shared->ne[3] == 1) {
+            shared->ne[0] == node->ne[0] && shared->ne[1] == node->ne[2] && shared->ne[2] == 1 && shared->ne[3] == 1) {
             const int outputs[] = { i, i + 1 };
             if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, outputs, 2)) {
                 ggml_cuda_mm_fusion_args_host fusion{};
@@ -2668,27 +2668,27 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused F32/Q8_0/Q4_K router MUL_MAT ([ne00, 256|512] x [ne00, 1]) + optional CPY + topk_moe + optional slot_map GET_ROWS
+    // Fused F32/Q8_0/Q4_K router MUL_MAT ([ne00, 256|512] x [ne00, 1..8]) + optional CPY + topk_moe + optional slot_map GET_ROWS
     if (node->op == GGML_OP_MUL_MAT && !scaled_mm && !cuda_ctx->in_concurrent_event &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
             node->src[0] && node->src[1] &&
             ((node->src[0]->type == GGML_TYPE_F32 && (node->src[0]->ne[0] % 4) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512)) ||
-             (node->src[0]->type == GGML_TYPE_Q8_0 && (node->src[0]->ne[0] % QK8_0) == 0 && node->src[0]->ne[1] == 512) ||
-             (node->src[0]->type == GGML_TYPE_Q4_K && (node->src[0]->ne[0] % QK_K) == 0 && node->src[0]->ne[1] == 512)) &&
+             (node->src[0]->type == GGML_TYPE_Q8_0 && (node->src[0]->ne[0] % QK8_0) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512)) ||
+             (node->src[0]->type == GGML_TYPE_Q4_K && (node->src[0]->ne[0] % QK_K) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512))) &&
             ggml_is_contiguous(node->src[0]) &&
-            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] == 1 &&
+            node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] >= 1 && node->src[1]->ne[1] <= 8 &&
             node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 && ggml_is_contiguous(node->src[1]) &&
             node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && !node->view_src &&
             !ggml_get_src_scale(node, 0) &&
             i + 2 < cgraph->n_nodes &&
             cuda_ctx->ensure_router_done_cnt(cuda_ctx->stream()) != nullptr) {
-        const bool has_cpy_view = i + 2 < cgraph->n_nodes &&
+        const bool has_cpy_view = node->src[1]->ne[1] == 1 && i + 2 < cgraph->n_nodes &&
             cgraph->nodes[i + 1]->op == GGML_OP_VIEW &&
             cgraph->nodes[i + 2]->op == GGML_OP_CPY &&
             cgraph->nodes[i + 2]->src[0] == node &&
             cgraph->nodes[i + 2]->src[1] == cgraph->nodes[i + 1] &&
             cgraph->nodes[i + 2]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[i + 2]);
-        const bool has_cpy_direct = !has_cpy_view && cgraph->nodes[i + 1]->op == GGML_OP_CPY &&
+        const bool has_cpy_direct = node->src[1]->ne[1] == 1 && !has_cpy_view && cgraph->nodes[i + 1]->op == GGML_OP_CPY &&
             cgraph->nodes[i + 1]->src[0] == node &&
             cgraph->nodes[i + 1]->type == GGML_TYPE_F32 && ggml_is_contiguous(cgraph->nodes[i + 1]);
         const bool has_cpy = has_cpy_view || has_cpy_direct;
@@ -2754,7 +2754,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         if (cand_smap && cand_smap->type == GGML_TYPE_I32 && cand_slots->type == GGML_TYPE_I32 &&
                             cand_smap->ne[0] == 1 && cand_smap->ne[1] == node->src[0]->ne[1] && cand_smap->ne[2] == 1 && cand_smap->ne[3] == 1 &&
                             ggml_is_contiguous(cand_smap) && ggml_is_contiguous(cand_slots) &&
-                            ggml_nelements(cand_slots) == weights->ne[1]) {
+                            ggml_nelements(cand_slots) == weights->ne[1] * node->src[1]->ne[1]) {
                             if (has_cont) { ops_all.push_back(GGML_OP_CONT); }
                             ops_all.push_back(GGML_OP_RESHAPE);
                             ops_all.push_back(GGML_OP_GET_ROWS);
@@ -4281,7 +4281,7 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 && (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512)) ||
                  ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_K) &&
                   (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512))) &&
-                cgraph->nodes[i]->src[1] && cgraph->nodes[i]->src[1]->ne[1] == 1 &&
+                cgraph->nodes[i]->src[1] && cgraph->nodes[i]->src[1]->ne[1] >= 1 && cgraph->nodes[i]->src[1]->ne[1] <= 8 &&
                 i + 2 < cgraph->n_nodes) {
             const bool has_cpy_view = i + 2 < cgraph->n_nodes &&
                 cgraph->nodes[i + 1]->op == GGML_OP_VIEW && cgraph->nodes[i + 2]->op == GGML_OP_CPY &&
