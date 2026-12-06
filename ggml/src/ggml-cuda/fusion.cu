@@ -2835,12 +2835,12 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused MUL_MAT_ID(down_exps) + MUL_MAT(down_shexp) (ncols_dst = 1..4, matching or mixed quant type, keeps has_fusion=false)
+    // Fused MUL_MAT_ID(down_exps) + MUL_MAT(down_shexp) (ncols_dst = 1..8, matching or mixed quant type, keeps has_fusion=false)
     if (node->op == GGML_OP_MUL_MAT_ID && !scaled_mm && !cuda_ctx->in_concurrent_event &&
             i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL_MAT &&
-            node->ne[2] >= 1 && node->ne[2] <= 4 && node->ne[3] == 1 &&
+            node->ne[2] >= 1 && node->ne[2] <= MMVQ_MAX_BATCH_SIZE && node->ne[3] == 1 &&
             ggml_cuda_should_fuse_mul_mat_vec_q(node) && !ggml_get_src_scale(node, 0) &&
-            ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 1])) {
+            ggml_cuda_should_use_mmvq(cgraph->nodes[i + 1]->src[0]->type, ggml_cuda_info().devices[ggml_cuda_get_device()].cc, node->ne[2])) {
         ggml_tensor * shared = cgraph->nodes[i + 1];
         const ggml_tensor * rw = node->src[0];
         const ggml_tensor * sw = shared->src[0];

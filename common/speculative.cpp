@@ -3152,7 +3152,7 @@ static std::unique_ptr<common_speculative_impl_ngram_cache> create_state_ngram_c
         uint32_t n_seq) {
     static const uint16_t n_draft = [] {
         const char * v = getenv("LLAMA_SPEC_NGRAM_CACHE_NDRAFT");
-        const int n = (v && *v) ? atoi(v) : 8;
+        const int n = (v && *v) ? atoi(v) : 7;
         return (uint16_t) std::max(1, std::min(16, n));
     }();
 
@@ -3299,9 +3299,12 @@ int32_t common_speculative_n_max(const common_params_speculative * spec) {
             case COMMON_SPECULATIVE_TYPE_NGRAM_MOD:
                 n_max = std::max(n_max, std::max(0, spec->ngram_mod.n_max));
                 break;
-            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE:
-                n_max = std::max(n_max, (int32_t) 8);
+            case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
+                const char * v = getenv("LLAMA_SPEC_NGRAM_CACHE_NDRAFT");
+                const int32_t nd = (v && *v) ? std::max(1, std::min(16, atoi(v))) : 7;
+                n_max = std::max(n_max, nd);
                 break;
+            }
             case COMMON_SPECULATIVE_TYPE_SELF_DRAFT: {
                 const char * v = getenv("LLAMA_SELF_SPEC_NDRAFT");
                 const int32_t nd = (v && *v) ? std::max(1, std::min(8, atoi(v))) : 6;

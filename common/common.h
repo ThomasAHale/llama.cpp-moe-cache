@@ -443,7 +443,7 @@ struct common_params_speculative {
                     break;
                 case COMMON_SPECULATIVE_TYPE_NGRAM_CACHE: {
                     const char * v = getenv("LLAMA_SPEC_NGRAM_CACHE_NDRAFT");
-                    const uint32_t nd = (v && *v) ? (uint32_t) std::max(1, std::min(16, atoi(v))) : 8u;
+                    const uint32_t nd = (v && *v) ? (uint32_t) std::max(1, std::min(16, atoi(v))) : 7u;
                     n = std::max<uint32_t>(n, nd);
                     break;
                 }

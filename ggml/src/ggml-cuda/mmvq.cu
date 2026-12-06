@@ -280,18 +280,19 @@ static constexpr __host__ __device__ int get_mmvq_mmid_max_batch_rdna4(ggml_type
         case GGML_TYPE_IQ3_S:   return 4;
         case GGML_TYPE_IQ3_XXS: return 4;
         case GGML_TYPE_IQ4_NL:  return 7;
-        case GGML_TYPE_IQ4_XS:  return 5;
-        case GGML_TYPE_MXFP4:   return 5;
+        case GGML_TYPE_IQ4_XS:  return MMVQ_MAX_BATCH_SIZE;
+        case GGML_TYPE_MXFP4:   return MMVQ_MAX_BATCH_SIZE;
         case GGML_TYPE_NVFP4:   return 5;
-        case GGML_TYPE_Q3_K:    return 4;
+        case GGML_TYPE_Q2_K:    return MMVQ_MAX_BATCH_SIZE;
+        case GGML_TYPE_Q3_K:    return MMVQ_MAX_BATCH_SIZE;
         case GGML_TYPE_Q4_0:    return 7;
         case GGML_TYPE_Q4_1:    return 7;
-        case GGML_TYPE_Q4_K:    return 4;
+        case GGML_TYPE_Q4_K:    return MMVQ_MAX_BATCH_SIZE;
         case GGML_TYPE_Q5_0:    return 7;
         case GGML_TYPE_Q5_1:    return 7;
-        case GGML_TYPE_Q5_K:    return 5;
-        case GGML_TYPE_Q6_K:    return 5;
-        case GGML_TYPE_Q8_0:    return 7;
+        case GGML_TYPE_Q5_K:    return MMVQ_MAX_BATCH_SIZE;
+        case GGML_TYPE_Q6_K:    return MMVQ_MAX_BATCH_SIZE;
+        case GGML_TYPE_Q8_0:    return MMVQ_MAX_BATCH_SIZE;
         default:                return MMVQ_MAX_BATCH_SIZE;
     }
 }
@@ -571,12 +572,12 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
                 case GGML_TYPE_Q5_0:
                 case GGML_TYPE_Q5_1:
                 case GGML_TYPE_Q2_K:
-                case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q5_K:
                 case GGML_TYPE_Q6_K:
                 case GGML_TYPE_IQ4_NL:
                 case GGML_TYPE_IQ4_XS:
                     return 8;
+                case GGML_TYPE_Q4_K:
                 case GGML_TYPE_Q8_0:
                 case GGML_TYPE_Q3_K:
                 case GGML_TYPE_MXFP4:
@@ -770,7 +771,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
             if (small_k == 1) {
                 return nwarps;
             }
-            if (type == GGML_TYPE_Q8_0) {
+            if (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_Q4_K) {
                 return 2;
             }
             return 1;
@@ -2757,7 +2758,7 @@ void ggml_cuda_mul_mat_vec_q(
                 GGML_ASSERT(ggml_is_contiguous(fusion->shared_gate));
                 fusion_local.shared_gate = fusion->shared_gate->data;
             } else {
-                GGML_ASSERT(fusion->shared_src1 && ne2 >= 1 && ne2 <= 4 && fusion->shared_src1->type == src1->type);
+                GGML_ASSERT(fusion->shared_src1 && ne2 >= 1 && ne2 <= MMVQ_MAX_BATCH_SIZE && fusion->shared_src1->type == src1->type);
                 GGML_ASSERT(fusion->shared_src1->ne[0] == ne10 && fusion->shared_src1->ne[1] == ne2 && fusion->shared_src1->ne[2] == 1 && fusion->shared_src1->ne[3] == 1);
             }
             fusion_local.shared_up  = fusion->shared_up->data;
