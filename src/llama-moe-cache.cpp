@@ -1025,6 +1025,9 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
     std::vector<int32_t> ids;
+    ggml_backend_buffer_ptr d2h_pin_buf; // persistent pinned host buffer for fast D2H readback of ids/pred/weights
+    uint8_t * d2h_pin_ptr = nullptr;
+    size_t    d2h_pin_cap = 0;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
 
@@ -1963,22 +1966,43 @@ struct llama_moe_cache::impl {
         lap(tm.scan);
 
         ids.resize(ggml_nelements(sel));
-        ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
+        const size_t sel_nb = ggml_nbytes(sel);
         const bool has_pred = lookahead_k > 0 && n_tok <= 8 && l.pred_ids != nullptr && l.pred_ids->buffer != nullptr &&
                               ggml_is_contiguous(l.pred_ids) && l.pred_ids->type == GGML_TYPE_I32 &&
                               il + lookahead_dist < (int32_t) layers.size() && layers[il + lookahead_dist].ig >= 0;
-        if (has_pred) {
-            pred_ids_buf.resize(ggml_nelements(l.pred_ids));
-            ggml_backend_tensor_get_async(backend, l.pred_ids, pred_ids_buf.data(), 0, ggml_nbytes(l.pred_ids));
-        }
+        const size_t pred_nb = has_pred ? ggml_nbytes(l.pred_ids) : 0;
         const bool has_weights = skip_wt_ratio > 0.0f && n_tok <= 8 && l.weights_src != nullptr && l.weights_src->buffer != nullptr &&
                                  ggml_is_contiguous(l.weights_src) && l.weights_src->type == GGML_TYPE_F32 &&
                                  ggml_nelements(l.weights_src) == (int64_t) ids.size();
+        const size_t wt_nb = has_weights ? ggml_nbytes(l.weights_src) : 0;
+        const size_t need_pin = GGML_PAD(sel_nb, 64) + GGML_PAD(pred_nb, 64) + GGML_PAD(wt_nb, 64);
+        if (need_pin > d2h_pin_cap) {
+            ggml_backend_buffer_type_t hbt = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend));
+            if (hbt != nullptr) {
+                const size_t alloc_sz = std::max<size_t>(need_pin, 65536);
+                d2h_pin_buf.reset(ggml_backend_buft_alloc_buffer(hbt, alloc_sz));
+                d2h_pin_ptr = d2h_pin_buf ? (uint8_t *) ggml_backend_buffer_get_base(d2h_pin_buf.get()) : nullptr;
+                d2h_pin_cap = d2h_pin_ptr ? alloc_sz : 0;
+            }
+        }
+        uint8_t * pin_sel  = d2h_pin_ptr ? d2h_pin_ptr : nullptr;
+        uint8_t * pin_pred = pin_sel ? (pin_sel + GGML_PAD(sel_nb, 64)) : nullptr;
+        uint8_t * pin_wt   = pin_pred ? (pin_pred + GGML_PAD(pred_nb, 64)) : nullptr;
+        ggml_backend_tensor_get_async(backend, sel, pin_sel ? (void *) pin_sel : (void *) ids.data(), 0, sel_nb);
+        if (has_pred) {
+            pred_ids_buf.resize(ggml_nelements(l.pred_ids));
+            ggml_backend_tensor_get_async(backend, l.pred_ids, pin_pred ? (void *) pin_pred : (void *) pred_ids_buf.data(), 0, pred_nb);
+        }
         if (has_weights) {
             weights_buf.resize(ids.size());
-            ggml_backend_tensor_get_async(backend, l.weights_src, weights_buf.data(), 0, ggml_nbytes(l.weights_src));
+            ggml_backend_tensor_get_async(backend, l.weights_src, pin_wt ? (void *) pin_wt : (void *) weights_buf.data(), 0, wt_nb);
         }
         ggml_backend_synchronize(backend);
+        if (pin_sel) {
+            memcpy(ids.data(), pin_sel, sel_nb);
+            if (has_pred)    { memcpy(pred_ids_buf.data(), pin_pred, pred_nb); }
+            if (has_weights) { memcpy(weights_buf.data(), pin_wt, wt_nb); }
+        }
         lap(tm.sync);
 
         if (trace != nullptr) {
