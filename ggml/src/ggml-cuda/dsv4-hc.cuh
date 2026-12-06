@@ -6,3 +6,18 @@ void ggml_cuda_op_dsv4_hc_pre(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 // gate_scale_in/gate_scale_out: the SCALE nodes of a fused SCALE -> SIGMOID -> SCALE chain feeding src[2]
 void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         const ggml_tensor * gate_scale_in = nullptr, const ggml_tensor * gate_scale_out = nullptr);
+
+// Dual-output fusion: [SCALE ->] [SIGMOID -> SCALE ->] DSV4_HC_POST -> [RESHAPE] -> RMS_NORM [-> MUL] (+ inline Q8_1)
+void ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx,
+        ggml_tensor * post_dst,
+        ggml_tensor * rms_norm_node,
+        ggml_tensor * mul_node,
+        const ggml_tensor * gate_scale_in,
+        const ggml_tensor * gate_scale_out,
+        bool flat_norm);
+
+// 4-op fusion: MUL(x, s) -> ADD(_, b) -> UNARY(SIGMOID) -> SCALE(_, scale, bias)
+void ggml_cuda_op_affine_sigmoid_scale(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mul_node,
+        const ggml_tensor * add_node,
+        ggml_tensor * scale_node);

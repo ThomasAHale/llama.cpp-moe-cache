@@ -1070,7 +1070,7 @@ static __global__ void mul_mat_vec_q(
             float val = active ? vec_dot_q_cuda(vx, &y[j*stride_col_y + kby], kbx_offset + row_w*stride_row_x + kbx, kqs) : 0.0f;
             val = warp_reduce_sum<half_w>(val);
             if (lane_h == 0 && uint32_t(row0 + row_w) < max_row) {
-                dst[j*stride_col_dst] = val;
+                dst[j*stride_col_dst] = val * fusion.out_scale;
             }
         }
         return;
@@ -1213,8 +1213,8 @@ small_k5_reduce:
         val1 = warp_reduce_sum<warp_size>(val1);
         dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
         if (threadIdx.x == 0) {
-            if (uint32_t(row0 + row_w0) < max_row) { dst[row_w0] = val0; }
-            if (uint32_t(row0 + row_w1) < max_row) { dst[row_w1] = val1; }
+            if (uint32_t(row0 + row_w0) < max_row) { dst[row_w0] = val0 * fusion.out_scale; }
+            if (uint32_t(row0 + row_w1) < max_row) { dst[row_w1] = val1 * fusion.out_scale; }
         }
         return;
     }
@@ -1478,9 +1478,7 @@ mmvq_epilogue:
                         }
                     }
                 }
-                if constexpr (has_fusion) {
-                    result *= fusion.out_scale;
-                }
+                result *= fusion.out_scale;
                 dst[j*stride_col_dst + i] = result;
             }
         }
@@ -1973,7 +1971,7 @@ static __global__ void mul_mat_vec_q_moe(
                 }
             }
         }
-        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result;
+        dst[channel_dst*stride_channel_dst + token_idx*stride_col_dst + row0 + threadIdx.x] = result * fusion.out_scale;
     }
 
     if constexpr (!has_fusion) {
@@ -2007,7 +2005,7 @@ static void mul_mat_vec_q_switch_fusion(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
-                            fusion.moe_weights != nullptr || fusion.out_scale != 1.0f;
+                            fusion.moe_weights != nullptr;
     if constexpr (c_ncols_dst <= 4) {
         if (has_fusion) {
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
@@ -2045,7 +2043,7 @@ static void mul_mat_vec_q_moe_launch(
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
-                            fusion.moe_weights != nullptr || fusion.out_scale != 1.0f;
+                            fusion.moe_weights != nullptr;
 
     if (has_fusion) {
         ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,

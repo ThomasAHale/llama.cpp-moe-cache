@@ -417,3 +417,383 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
             nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
             gate_in, gate_out);
 }
+
+template <bool has_comb, bool gated, bool has_mul, bool emit_q8_1>
+static __global__ void dsv4_hc_post_rms_norm_per_stream_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ comb,
+        const float * __restrict__ mul_w,
+        float * __restrict__       dst_post,
+        float * __restrict__       dst_norm,
+        block_q8_1 * __restrict__  q8_dst,
+        int64_t n_embd,
+        int64_t hc,
+        int64_t sx0, int64_t sx1,
+        int64_t sr0, int64_t sr1, int64_t sr2,
+        int64_t sp0, int64_t sp1,
+        int64_t sc0, int64_t sc1, int64_t sc2,
+        int64_t sd0, int64_t sd1, int64_t sd2,
+        int64_t sn1, int64_t sn2,
+        int64_t mul_ne0, int64_t mul_ne1, int64_t mul_ne2,
+        int64_t smw1, int64_t smw2,
+        float gate_scale_in,
+        float gate_scale_out,
+        float eps) {
+    constexpr int BLOCK = 256;
+    constexpr int MAX_REG = 16;
+    const int64_t idst = blockIdx.x;
+    const int64_t it   = blockIdx.y;
+    const int     tid  = threadIdx.x;
+
+    float p = post[idst * sp0 + it * sp1];
+    if constexpr (gated) {
+        p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+    }
+
+    float vals[MAX_REG];
+    float sq = 0.0f;
+    int k = 0;
+    for (int64_t i0 = tid; i0 < n_embd; i0 += BLOCK, ++k) {
+        float sum = x[i0 * sx0 + it * sx1] * p;
+        if constexpr (has_comb) {
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                sum += residual[i0 * sr0 + isrc * sr1 + it * sr2] * comb[idst * sc0 + isrc * sc1 + it * sc2];
+            }
+        } else {
+            sum += residual[i0 * sr0 + idst * sr1 + it * sr2];
+        }
+        dst_post[i0 * sd0 + idst * sd1 + it * sd2] = sum;
+        if (k < MAX_REG) {
+            vals[k] = sum;
+        }
+        sq += sum * sum;
+    }
+
+    sq = warp_reduce_sum<WARP_SIZE>(sq);
+    __shared__ float s_sq[BLOCK / WARP_SIZE];
+    if ((tid & (WARP_SIZE - 1)) == 0) {
+        s_sq[tid / WARP_SIZE] = sq;
+    }
+    __syncthreads();
+    float total_sq = 0.0f;
+#pragma unroll
+    for (int w = 0; w < BLOCK / WARP_SIZE; ++w) {
+        total_sq += s_sq[w];
+    }
+    const float inv_rms = rsqrtf(total_sq / (float) n_embd + eps);
+
+    k = 0;
+    for (int64_t i0 = tid; i0 < n_embd; i0 += BLOCK, ++k) {
+        const float v = (k < MAX_REG) ? vals[k] : dst_post[i0 * sd0 + idst * sd1 + it * sd2];
+        float nv = v * inv_rms;
+        if constexpr (has_mul) {
+            nv *= mul_w[(i0 % mul_ne0) + (idst % mul_ne1) * smw1 + (it % mul_ne2) * smw2];
+        }
+        dst_norm[i0 + idst * sn1 + it * sn2] = nv;
+        if constexpr (emit_q8_1) {
+            const int lane = tid & (QK8_1 - 1);
+            const float amax = warp_reduce_max<QK8_1>(fabsf(nv));
+            const float d = amax / 127.0f;
+            const int q = (amax > 0.0f) ? (int) lrintf(nv / d) : 0;
+            const float qsum = warp_reduce_sum<QK8_1>((float) q) * d;
+            block_q8_1 * bq = q8_dst + (size_t) (it * hc + idst) * (size_t) (n_embd / QK8_1) + (size_t) (i0 / QK8_1);
+            bq->qs[lane] = (int8_t) q;
+            if (lane == 0) {
+                bq->ds = make_half2(__float2half(d), __float2half(qsum));
+            }
+        }
+    }
+}
+
+template <bool has_comb, bool gated, bool has_mul, bool emit_q8_1>
+static __global__ void dsv4_hc_post_rms_norm_flat_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ residual,
+        const float * __restrict__ post,
+        const float * __restrict__ comb,
+        const float * __restrict__ mul_w,
+        float * __restrict__       dst_post,
+        float * __restrict__       dst_norm,
+        block_q8_1 * __restrict__  q8_dst,
+        int64_t n_embd,
+        int64_t hc,
+        int64_t sx0, int64_t sx1,
+        int64_t sr0, int64_t sr1, int64_t sr2,
+        int64_t sp0, int64_t sp1,
+        int64_t sc0, int64_t sc1, int64_t sc2,
+        int64_t sd0, int64_t sd1, int64_t sd2,
+        int64_t mul_ne0, int64_t mul_ne1, int64_t smw1,
+        float gate_scale_in,
+        float gate_scale_out,
+        float eps) {
+    constexpr int BLOCK = 1024;
+    constexpr int MAX_REG = 16;
+    const int64_t it     = blockIdx.x;
+    const int     tid    = threadIdx.x;
+    const int64_t hc_dim = hc * n_embd;
+
+    float vals[MAX_REG];
+    float sq = 0.0f;
+    int k = 0;
+    for (int64_t idx = tid; idx < hc_dim; idx += BLOCK, ++k) {
+        const int64_t idst = idx / n_embd;
+        const int64_t i0   = idx - idst * n_embd;
+        float p = post[idst * sp0 + it * sp1];
+        if constexpr (gated) {
+            p = gate_scale_out * (1.0f / (1.0f + expf(-(gate_scale_in * p))));
+        }
+        float sum = x[i0 * sx0 + it * sx1] * p;
+        if constexpr (has_comb) {
+            for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                sum += residual[i0 * sr0 + isrc * sr1 + it * sr2] * comb[idst * sc0 + isrc * sc1 + it * sc2];
+            }
+        } else {
+            sum += residual[i0 * sr0 + idst * sr1 + it * sr2];
+        }
+        dst_post[i0 * sd0 + idst * sd1 + it * sd2] = sum;
+        if (k < MAX_REG) {
+            vals[k] = sum;
+        }
+        sq += sum * sum;
+    }
+
+    sq = warp_reduce_sum<WARP_SIZE>(sq);
+    __shared__ float s_sq[BLOCK / WARP_SIZE];
+    if ((tid & (WARP_SIZE - 1)) == 0) {
+        s_sq[tid / WARP_SIZE] = sq;
+    }
+    __syncthreads();
+    float total_sq = 0.0f;
+#pragma unroll
+    for (int w = 0; w < BLOCK / WARP_SIZE; ++w) {
+        total_sq += s_sq[w];
+    }
+    const float inv_rms = rsqrtf(total_sq / (float) hc_dim + eps);
+
+    k = 0;
+    for (int64_t idx = tid; idx < hc_dim; idx += BLOCK, ++k) {
+        const int64_t idst = idx / n_embd;
+        const int64_t i0   = idx - idst * n_embd;
+        const float v = (k < MAX_REG) ? vals[k] : dst_post[i0 * sd0 + idst * sd1 + it * sd2];
+        float nv = v * inv_rms;
+        if constexpr (has_mul) {
+            nv *= mul_w[(idx % mul_ne0) + (it % mul_ne1) * smw1];
+        }
+        dst_norm[idx + it * hc_dim] = nv;
+        if constexpr (emit_q8_1) {
+            const int lane = tid & (QK8_1 - 1);
+            const float amax = warp_reduce_max<QK8_1>(fabsf(nv));
+            const float d = amax / 127.0f;
+            const int q = (amax > 0.0f) ? (int) lrintf(nv / d) : 0;
+            const float qsum = warp_reduce_sum<QK8_1>((float) q) * d;
+            block_q8_1 * bq = q8_dst + (size_t) it * (size_t) (hc_dim / QK8_1) + (size_t) (idx / QK8_1);
+            bq->qs[lane] = (int8_t) q;
+            if (lane == 0) {
+                bq->ds = make_half2(__float2half(d), __float2half(qsum));
+            }
+        }
+    }
+}
+
+void ggml_cuda_op_dsv4_hc_post_rms_norm(ggml_backend_cuda_context & ctx,
+        ggml_tensor * post_dst,
+        ggml_tensor * rms_norm_node,
+        ggml_tensor * mul_node,
+        const ggml_tensor * gate_scale_in,
+        const ggml_tensor * gate_scale_out,
+        bool flat_norm) {
+    const ggml_tensor * x        = post_dst->src[0];
+    const ggml_tensor * residual = post_dst->src[1];
+    const ggml_tensor * comb     = post_dst->src[3];
+
+    const bool          gated = gate_scale_out != nullptr;
+    const ggml_tensor * post  = gated ? gate_scale_in->src[0] : post_dst->src[2];
+
+    const float gate_in  = (gated && gate_scale_in->op == GGML_OP_SCALE) ? ggml_get_op_params_f32(gate_scale_in,  0) : 1.0f;
+    const float gate_out = gated ? ggml_get_op_params_f32(gate_scale_out, 0) : 1.0f;
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm_node->op_params, sizeof(float));
+
+    ggml_tensor * norm_dst = mul_node ? mul_node : rms_norm_node;
+    const ggml_tensor * mul_w = nullptr;
+    if (mul_node) {
+        mul_w = (mul_node->src[0] == rms_norm_node) ? mul_node->src[1] : mul_node->src[0];
+    }
+
+    const int64_t n_embd   = x->ne[0];
+    const int64_t n_tokens = x->ne[1];
+    const int64_t hc       = residual->ne[1];
+    const int64_t hc_dim   = hc * n_embd;
+
+    GGML_TENSOR_LOCALS(size_t, nbx, x,        nb);
+    GGML_TENSOR_LOCALS(size_t, nbr, residual, nb);
+    GGML_TENSOR_LOCALS(size_t, nbp, post,     nb);
+    GGML_TENSOR_LOCALS(size_t, nbd, post_dst, nb);
+
+    const size_t nbc0 = comb ? comb->nb[0] : 0;
+    const size_t nbc1 = comb ? comb->nb[1] : 0;
+    const size_t nbc2 = comb ? comb->nb[2] : 0;
+
+    const bool can_q8_1 = (WARP_SIZE == QK8_1) && n_tokens <= 8 &&
+        ggml_is_contiguous(norm_dst) &&
+        (flat_norm ? (hc_dim % MATRIX_ROW_PADDING == 0) : (n_embd % MATRIX_ROW_PADDING == 0));
+
+    block_q8_1 * q8_1_d = nullptr;
+    int q8_slot = -1;
+    if (can_q8_1) {
+        const size_t q8_nbytes = (size_t) n_tokens * (size_t) (hc_dim / QK8_1) * sizeof(block_q8_1);
+        q8_slot = ctx.pick_q8_1_cache_slot(norm_dst->data);
+        q8_1_d  = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, ctx.stream(), q8_slot);
+    }
+    const bool emit_q8 = (q8_1_d != nullptr);
+
+    const int64_t mul_ne0 = mul_w ? mul_w->ne[0] : 1;
+    const int64_t mul_ne1 = mul_w ? mul_w->ne[1] : 1;
+    const int64_t mul_ne2 = mul_w ? mul_w->ne[2] : 1;
+    const int64_t smw1    = mul_w ? (mul_w->nb[1] / sizeof(float)) : 0;
+    const int64_t smw2    = mul_w ? (mul_w->nb[2] / sizeof(float)) : 0;
+
+    auto dispatch = [&](auto has_comb_t, auto gated_t, auto has_mul_t, auto emit_q8_t) {
+        constexpr bool HC = decltype(has_comb_t)::value;
+        constexpr bool GT = decltype(gated_t)::value;
+        constexpr bool HM = decltype(has_mul_t)::value;
+        constexpr bool EQ = decltype(emit_q8_t)::value;
+        if (flat_norm) {
+            const dim3 grid((unsigned int) n_tokens, 1, 1);
+            const dim3 block(1024, 1, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+            ggml_cuda_kernel_launch(dsv4_hc_post_rms_norm_flat_f32<HC, GT, HM, EQ>, lp,
+                    (const float *) x->data, (const float *) residual->data,
+                    (const float *) post->data, comb ? (const float *) comb->data : nullptr,
+                    mul_w ? (const float *) mul_w->data : nullptr,
+                    (float *) post_dst->data, (float *) norm_dst->data, q8_1_d,
+                    n_embd, hc,
+                    nbx0 / sizeof(float), nbx1 / sizeof(float),
+                    nbr0 / sizeof(float), nbr1 / sizeof(float), nbr2 / sizeof(float),
+                    nbp0 / sizeof(float), nbp1 / sizeof(float),
+                    nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
+                    nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
+                    mul_ne0, mul_ne1, smw1,
+                    gate_in, gate_out, eps);
+        } else {
+            const dim3 grid((unsigned int) hc, (unsigned int) n_tokens, 1);
+            const dim3 block(256, 1, 1);
+            const ggml_cuda_kernel_launch_params lp(grid, block, 0, ctx.stream());
+            ggml_cuda_kernel_launch(dsv4_hc_post_rms_norm_per_stream_f32<HC, GT, HM, EQ>, lp,
+                    (const float *) x->data, (const float *) residual->data,
+                    (const float *) post->data, comb ? (const float *) comb->data : nullptr,
+                    mul_w ? (const float *) mul_w->data : nullptr,
+                    (float *) post_dst->data, (float *) norm_dst->data, q8_1_d,
+                    n_embd, hc,
+                    nbx0 / sizeof(float), nbx1 / sizeof(float),
+                    nbr0 / sizeof(float), nbr1 / sizeof(float), nbr2 / sizeof(float),
+                    nbp0 / sizeof(float), nbp1 / sizeof(float),
+                    nbc0 / sizeof(float), nbc1 / sizeof(float), nbc2 / sizeof(float),
+                    nbd0 / sizeof(float), nbd1 / sizeof(float), nbd2 / sizeof(float),
+                    norm_dst->nb[1] / sizeof(float), norm_dst->nb[2] / sizeof(float),
+                    mul_ne0, mul_ne1, mul_ne2, smw1, smw2,
+                    gate_in, gate_out, eps);
+        }
+    };
+
+    const int mask = (comb != nullptr ? 8 : 0) | (gated ? 4 : 0) | (mul_w != nullptr ? 2 : 0) | (emit_q8 ? 1 : 0);
+    switch (mask) {
+        case  0: dispatch(std::false_type{}, std::false_type{}, std::false_type{}, std::false_type{}); break;
+        case  1: dispatch(std::false_type{}, std::false_type{}, std::false_type{}, std::true_type{});  break;
+        case  2: dispatch(std::false_type{}, std::false_type{}, std::true_type{},  std::false_type{}); break;
+        case  3: dispatch(std::false_type{}, std::false_type{}, std::true_type{},  std::true_type{});  break;
+        case  4: dispatch(std::false_type{}, std::true_type{},  std::false_type{}, std::false_type{}); break;
+        case  5: dispatch(std::false_type{}, std::true_type{},  std::false_type{}, std::true_type{});  break;
+        case  6: dispatch(std::false_type{}, std::true_type{},  std::true_type{},  std::false_type{}); break;
+        case  7: dispatch(std::false_type{}, std::true_type{},  std::true_type{},  std::true_type{});  break;
+        case  8: dispatch(std::true_type{},  std::false_type{}, std::false_type{}, std::false_type{}); break;
+        case  9: dispatch(std::true_type{},  std::false_type{}, std::false_type{}, std::true_type{});  break;
+        case 10: dispatch(std::true_type{},  std::false_type{}, std::true_type{},  std::false_type{}); break;
+        case 11: dispatch(std::true_type{},  std::false_type{}, std::true_type{},  std::true_type{});  break;
+        case 12: dispatch(std::true_type{},  std::true_type{},  std::false_type{}, std::false_type{}); break;
+        case 13: dispatch(std::true_type{},  std::true_type{},  std::false_type{}, std::true_type{});  break;
+        case 14: dispatch(std::true_type{},  std::true_type{},  std::true_type{},  std::false_type{}); break;
+        case 15: dispatch(std::true_type{},  std::true_type{},  std::true_type{},  std::true_type{});  break;
+    }
+
+    if (emit_q8) {
+        auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+        cache.src_data        = norm_dst->data;
+        cache.src_nbytes      = ggml_nbytes(norm_dst);
+        cache.src_type        = norm_dst->type;
+        cache.ne10            = norm_dst->ne[0];
+        cache.ne11            = norm_dst->ne[1];
+        cache.ne12            = norm_dst->ne[2];
+        cache.ne13            = norm_dst->ne[3];
+        cache.s11             = norm_dst->nb[1] / sizeof(float);
+        cache.s12             = norm_dst->nb[2] / sizeof(float);
+        cache.s13             = norm_dst->nb[3] / sizeof(float);
+        cache.ne10_padded     = norm_dst->ne[0];
+        cache.flat_ne         = hc_dim * n_tokens;
+        cache.valid           = true;
+        cache.populated_in_op = true;
+        ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+    }
+}
+
+static __global__ void affine_sigmoid_scale_f32(
+        const float * __restrict__ x,
+        const float * __restrict__ s,
+        const float * __restrict__ b,
+        float * __restrict__       dst,
+        int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3,
+        int64_t sx0, int64_t sx1, int64_t sx2, int64_t sx3,
+        int64_t sne0, int64_t sne1, int64_t sne2, int64_t sne3,
+        int64_t ss0, int64_t ss1, int64_t ss2, int64_t ss3,
+        int64_t bne0, int64_t bne1, int64_t bne2, int64_t bne3,
+        int64_t sb0, int64_t sb1, int64_t sb2, int64_t sb3,
+        int64_t sd0, int64_t sd1, int64_t sd2, int64_t sd3,
+        float scale_val, float bias_val) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = ne0 * ne1 * ne2 * ne3;
+    if (idx >= total) {
+        return;
+    }
+    const int64_t i0 = idx % ne0;
+    const int64_t r1 = idx / ne0;
+    const int64_t i1 = r1 % ne1;
+    const int64_t r2 = r1 / ne1;
+    const int64_t i2 = r2 % ne2;
+    const int64_t i3 = r2 / ne2;
+
+    const float xv = x[i0 * sx0 + i1 * sx1 + i2 * sx2 + i3 * sx3];
+    const float sv = s[(i0 % sne0) * ss0 + (i1 % sne1) * ss1 + (i2 % sne2) * ss2 + (i3 % sne3) * ss3];
+    const float bv = b[(i0 % bne0) * sb0 + (i1 % bne1) * sb1 + (i2 % bne2) * sb2 + (i3 % bne3) * sb3];
+    const float sig = 1.0f / (1.0f + expf(-(xv * sv + bv)));
+    dst[i0 * sd0 + i1 * sd1 + i2 * sd2 + i3 * sd3] = scale_val * sig + bias_val;
+}
+
+void ggml_cuda_op_affine_sigmoid_scale(ggml_backend_cuda_context & ctx,
+        const ggml_tensor * mul_node,
+        const ggml_tensor * add_node,
+        ggml_tensor * scale_node) {
+    const ggml_tensor * x = mul_node->src[0];
+    const ggml_tensor * s = mul_node->src[1];
+    const ggml_tensor * b = (add_node->src[0] == mul_node) ? add_node->src[1] : add_node->src[0];
+
+    const float scale_val = ggml_get_op_params_f32(scale_node, 0);
+    const float bias_val  = ggml_get_op_params_f32(scale_node, 1);
+
+    const int64_t total = ggml_nelements(scale_node);
+    const int bs = 256;
+    const dim3 grid((unsigned int) ((total + bs - 1) / bs), 1, 1);
+    const ggml_cuda_kernel_launch_params lp(grid, dim3(bs, 1, 1), 0, ctx.stream());
+    ggml_cuda_kernel_launch(affine_sigmoid_scale_f32, lp,
+            (const float *) x->data, (const float *) s->data, (const float *) b->data, (float *) scale_node->data,
+            scale_node->ne[0], scale_node->ne[1], scale_node->ne[2], scale_node->ne[3],
+            x->nb[0] / sizeof(float), x->nb[1] / sizeof(float), x->nb[2] / sizeof(float), x->nb[3] / sizeof(float),
+            s->ne[0], s->ne[1], s->ne[2], s->ne[3],
+            s->nb[0] / sizeof(float), s->nb[1] / sizeof(float), s->nb[2] / sizeof(float), s->nb[3] / sizeof(float),
+            b->ne[0], b->ne[1], b->ne[2], b->ne[3],
+            b->nb[0] / sizeof(float), b->nb[1] / sizeof(float), b->nb[2] / sizeof(float), b->nb[3] / sizeof(float),
+            scale_node->nb[0] / sizeof(float), scale_node->nb[1] / sizeof(float), scale_node->nb[2] / sizeof(float), scale_node->nb[3] / sizeof(float),
+            scale_val, bias_val);
+}
