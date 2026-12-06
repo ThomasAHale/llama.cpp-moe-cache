@@ -236,6 +236,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     bool cross_vocab = false;
     std::vector<llama_tokens> dft_tokens; // per-seq tokens currently resident in ctx_dft KV cache (cross_vocab mode)
     std::vector<bool> dft_logits_valid;   // true when ctx_dft already holds logits for dft_tokens[seq_id].back()
+    std::vector<llama_tokens> tgt_prev;   // per-seq target tokens already translated into s_ctx_cached
+    std::vector<std::string>  s_ctx_cached;
+    std::vector<bool>         mapped_chat_cached;
     struct chat_delim_map {
         std::string tgt_bos;
         std::string tgt_u_open, dft_u_open;
@@ -304,7 +307,12 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             cross_vocab = true;
             dft_tokens.resize(n_seq);
             dft_logits_valid.assign(n_seq, false);
-            try {
+            tgt_prev.resize(n_seq);
+            s_ctx_cached.resize(n_seq);
+            mapped_chat_cached.assign(n_seq, false);
+            const char * cm_env = std::getenv("LLAMA_SPEC_CHAT_MAP");
+            const bool allow_chat_map = !(cm_env && cm_env[0] == '0');
+            if (allow_chat_map) try {
                 const auto * mdl_tgt = llama_get_model(ctx_tgt);
                 const auto * mdl_dft = llama_get_model(ctx_dft);
                 auto tmpl_tgt = common_chat_templates_init(mdl_tgt, "");
@@ -435,6 +443,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         if (cross_vocab) {
             dft_tokens[seq_id].clear();
             dft_logits_valid[seq_id] = false;
+            tgt_prev[seq_id].clear();
+            s_ctx_cached[seq_id].clear();
+            mapped_chat_cached[seq_id] = false;
             if (auto * mem_dft = llama_get_memory(params.ctx_dft)) {
                 llama_memory_seq_rm(mem_dft, seq_id, -1, -1);
             }
@@ -516,51 +527,73 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
 
                 llama_tokens tgt_all = *dp.prompt;
                 tgt_all.push_back(dp.id_last);
-                std::string s_ctx;
-                bool mapped_chat = false;
-                if (chat_map.valid) {
-                    std::string raw = common_detokenize(vocab_tgt, tgt_all, /*special=*/ true);
-                    if (!chat_map.tgt_bos.empty() && raw.rfind(chat_map.tgt_bos, 0) == 0) {
-                        raw.erase(0, chat_map.tgt_bos.size());
-                    }
-                    auto replace_all = [&](const std::string & from, const std::string & to) -> bool {
-                        if (from.empty() || from == to) { return false; }
-                        bool hit = false;
+                auto apply_rules = [&](std::string & s) -> bool {
+                    bool hit = false;
+                    for (const auto & kv : chat_map.rules) {
+                        if (kv.first.empty() || kv.first == kv.second) { continue; }
                         size_t pos = 0;
-                        while ((pos = raw.find(from, pos)) != std::string::npos) {
-                            raw.replace(pos, from.size(), to);
-                            pos += to.size();
+                        while ((pos = s.find(kv.first, pos)) != std::string::npos) {
+                            s.replace(pos, kv.first.size(), kv.second);
+                            pos += kv.second.size();
                             hit = true;
                         }
-                        return hit;
-                    };
-                    if (!chat_map.tgt_u_open.empty() && raw.rfind(chat_map.tgt_u_open, 0) == 0) {
-                        raw.replace(0, chat_map.tgt_u_open.size(), chat_map.dft_u_open);
-                        mapped_chat = true;
-                    } else if (!chat_map.tgt_s2u.empty()) {
-                        size_t p = raw.find(chat_map.tgt_s2u);
-                        if (p != std::string::npos && p > 0) {
-                            raw.replace(p, chat_map.tgt_s2u.size(), chat_map.dft_s2u);
-                            if (!chat_map.tgt_s_open.empty() && raw.rfind(chat_map.tgt_s_open, 0) == 0) {
-                                raw.replace(0, chat_map.tgt_s_open.size(), chat_map.dft_s_open);
-                            } else if (!chat_map.dft_s_open.empty()) {
-                                raw.insert(0, chat_map.dft_s_open);
+                    }
+                    return hit;
+                };
+                auto & tp = tgt_prev[seq_id];
+                auto & sc = s_ctx_cached[seq_id];
+                bool is_ext = !tp.empty() && tgt_all.size() >= tp.size() &&
+                              std::equal(tp.begin(), tp.end(), tgt_all.begin());
+                if (is_ext) {
+                    if (tgt_all.size() > tp.size()) {
+                        llama_tokens delta(tgt_all.begin() + tp.size(), tgt_all.end());
+                        if (mapped_chat_cached[seq_id]) {
+                            std::string d = common_detokenize(vocab_tgt, delta, /*special=*/ true);
+                            apply_rules(d);
+                            sc += d;
+                        } else {
+                            sc += common_detokenize(vocab_tgt, delta, /*special=*/ false);
+                        }
+                        tp = tgt_all;
+                    }
+                } else {
+                    bool mapped_chat = false;
+                    sc.clear();
+                    if (chat_map.valid) {
+                        std::string raw = common_detokenize(vocab_tgt, tgt_all, /*special=*/ true);
+                        if (!chat_map.tgt_bos.empty() && raw.rfind(chat_map.tgt_bos, 0) == 0) {
+                            raw.erase(0, chat_map.tgt_bos.size());
+                        }
+                        if (!chat_map.tgt_u_open.empty() && raw.rfind(chat_map.tgt_u_open, 0) == 0) {
+                            raw.replace(0, chat_map.tgt_u_open.size(), chat_map.dft_u_open);
+                            mapped_chat = true;
+                        } else if (!chat_map.tgt_s2u.empty()) {
+                            size_t p = raw.find(chat_map.tgt_s2u);
+                            if (p != std::string::npos && p > 0) {
+                                raw.replace(p, chat_map.tgt_s2u.size(), chat_map.dft_s2u);
+                                if (!chat_map.tgt_s_open.empty() && raw.rfind(chat_map.tgt_s_open, 0) == 0) {
+                                    raw.replace(0, chat_map.tgt_s_open.size(), chat_map.dft_s_open);
+                                } else if (!chat_map.dft_s_open.empty()) {
+                                    raw.insert(0, chat_map.dft_s_open);
+                                }
+                                mapped_chat = true;
                             }
+                        }
+                        if (apply_rules(raw)) {
                             mapped_chat = true;
                         }
-                    }
-                    for (const auto & kv : chat_map.rules) {
-                        if (replace_all(kv.first, kv.second)) {
-                            mapped_chat = true;
+                        if (mapped_chat) {
+                            sc = std::move(raw);
                         }
                     }
-                    if (mapped_chat) {
-                        s_ctx = std::move(raw);
+                    if (!mapped_chat) {
+                        sc = common_detokenize(vocab_tgt, tgt_all, /*special=*/ false);
                     }
+                    mapped_chat_cached[seq_id] = mapped_chat;
+                    tp = std::move(tgt_all);
                 }
-                if (!mapped_chat) {
-                    s_ctx = common_detokenize(vocab_tgt, tgt_all, /*special=*/ false);
-                }
+                const bool mapped_chat = mapped_chat_cached[seq_id];
+                const std::string & s_ctx = sc;
                 if (s_ctx.empty()) {
                     continue;
                 }

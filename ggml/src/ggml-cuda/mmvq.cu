@@ -2352,31 +2352,41 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
-
-    constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
-    const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
-    const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
-    const dim3 block_dims(warp_size, ncols_dst);
-    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+        const int warp_size, const int nchannels_dst, const mmvq_parameter_table_id table_id, cudaStream_t stream) {
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr ||
                             fusion.moe_weights != nullptr;
 
-    if (has_fusion) {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
-    } else {
-        ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
-            vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
-            stride_row_x, stride_col_y, stride_col_dst,
-            stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride);
+    const auto launch_rpb = [&](auto rpb_tag) {
+        constexpr int rows_per_block = decltype(rpb_tag)::value;
+        const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
+        const dim3 block_nums(nblocks_rows, nchannels_dst + (fusion.shared_up != nullptr));
+        const dim3 block_dims(warp_size, ncols_dst);
+        const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(block_nums, block_dims, 0, stream);
+        if (has_fusion) {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        } else {
+            ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, false>, launch_params,
+                vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
+                stride_row_x, stride_col_y, stride_col_dst,
+                stride_channel_x, stride_channel_y, stride_channel_dst,
+                ncols_dst, ids_stride);
+        }
+    };
+
+    if constexpr (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+                  type == GGML_TYPE_Q6_K || type == GGML_TYPE_MXFP4) {
+        if (table_id == MMVQ_PARAMETERS_RDNA4 && nrows_x >= 512) {
+            launch_rpb(std::integral_constant<int, 4>{});
+            return;
+        }
     }
+    launch_rpb(std::integral_constant<int, 2>{});
 }
 
 template <ggml_type type>
@@ -2475,7 +2485,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, warp_size, nchannels_dst, table_id, stream);
         return;
     }
 
@@ -2632,6 +2642,97 @@ static void mul_mat_vec_q_switch_ncols_dst(
             GGML_ABORT("fatal error");
     }
 }
+// Single-launch deterministic Split-K Q8_0 GEMV for small-nrows, large-ncols matrices (e.g. [16384, 24], nt=1..8).
+// Loads each block_q8_0 weight ONCE across all c_ncols_dst tokens while saturating all SMs/CUs.
+template <int c_ncols_dst>
+static __global__ void mul_mat_vec_q8_0_splitk(
+        const block_q8_0 * __restrict__ x,
+        const block_q8_1 * __restrict__ y,
+        float * __restrict__            dst,
+        float * __restrict__            partials,
+        uint32_t * __restrict__         counters,
+        const int64_t                   n_blocks,
+        const int64_t                   stride_row_x,
+        const int64_t                   stride_col_y,
+        const int64_t                   stride_col_dst,
+        const int                       split_k) {
+    constexpr int BLOCK = 128;
+    const int row = blockIdx.x;
+    const int sk  = blockIdx.y;
+    const int tid = threadIdx.x;
+
+    const int64_t c0 = ((int64_t) sk * n_blocks) / split_k;
+    const int64_t c1 = ((int64_t) (sk + 1) * n_blocks) / split_k;
+    const block_q8_0 * x_row = x + (size_t) row * stride_row_x;
+
+    const int sub = tid & 3;
+    const int j0  = sub * 2;
+    const int j1  = j0 + 1;
+
+    float acc[c_ncols_dst];
+#pragma unroll
+    for (int t = 0; t < c_ncols_dst; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    for (int64_t b = c0 + (tid >> 2); b < c1; b += (BLOCK >> 2)) {
+        const block_q8_0 * bx = x_row + b;
+        const float dx = __half2float(bx->d);
+        const int v0 = get_int_b2(bx->qs, j0);
+        const int v1 = get_int_b2(bx->qs, j1);
+#pragma unroll
+        for (int t = 0; t < c_ncols_dst; ++t) {
+            const block_q8_1 * by = y + (size_t) t * stride_col_y + b;
+            const int u0 = get_int_b4(by->qs, j0);
+            const int u1 = get_int_b4(by->qs, j1);
+            const int sumi = ggml_cuda_dp4a(v0, u0, ggml_cuda_dp4a(v1, u1, 0));
+            acc[t] += (float) sumi * (dx * __low2float(by->ds));
+        }
+    }
+
+    __shared__ float s_sum[BLOCK / WARP_SIZE][c_ncols_dst];
+    __shared__ int   s_is_last;
+    const int warp = tid / WARP_SIZE;
+    const int lane = tid & (WARP_SIZE - 1);
+#pragma unroll
+    for (int t = 0; t < c_ncols_dst; ++t) {
+        const float ws = warp_reduce_sum<WARP_SIZE>(acc[t]);
+        if (lane == 0) {
+            s_sum[warp][t] = ws;
+        }
+    }
+    __syncthreads();
+
+    if (tid < c_ncols_dst) {
+        float bsum = 0.0f;
+#pragma unroll
+        for (int w = 0; w < BLOCK / WARP_SIZE; ++w) {
+            bsum += s_sum[w][tid];
+        }
+        atomicExch((uint32_t *) &partials[(row * split_k + sk) * c_ncols_dst + tid], __float_as_uint(bsum));
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence();
+        const uint32_t done = atomicAdd(&counters[row], 1u) + 1u;
+        s_is_last = (done == (uint32_t) split_k) ? 1 : 0;
+        if (s_is_last) {
+            atomicExch(&counters[row], 0u);
+            __threadfence();
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last && tid < c_ncols_dst) {
+        float total = 0.0f;
+        for (int s = 0; s < split_k; ++s) {
+            total += __uint_as_float(atomicAdd((uint32_t *) &partials[(row * split_k + s) * c_ncols_dst + tid], 0u));
+        }
+        dst[(size_t) tid * stride_col_dst + row] = total;
+    }
+}
+
 static void mul_mat_vec_q_switch_type(
         const void * vx, const ggml_type type_x, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
         const int ncols_x, const int nrows_x, const int ncols_dst,
@@ -3131,6 +3232,46 @@ void ggml_cuda_mul_mat_vec_q(
             sc.valid = true; sc.populated_in_op = true;
             ctx.q8_1_cache_mru[ctx.curr_stream_no] = s_slot;
             return;
+        }
+    }
+
+    // Fast path: Split-K Q8_0 GEMV for small-nrows, large-ncols projections (e.g. [16384, 24], nt=1..8)
+    {
+        const bool has_any_fusion = fusion_local.gate != nullptr || fusion_local.x_bias != nullptr ||
+                                    fusion_local.gate_bias != nullptr || fusion_local.x_scale != nullptr ||
+                                    fusion_local.gate_scale != nullptr || fusion_local.moe_weights != nullptr ||
+                                    fusion_local.shared_up != nullptr || fusion_local.multi_n > 1 ||
+                                    fusion_local.out_scale != 1.0f;
+        const int nsm = ggml_cuda_info().devices[ctx.device].nsm;
+        if (src0->type == GGML_TYPE_Q8_0 && !ids && !has_any_fusion &&
+            ncols_dst >= 1 && ncols_dst <= 8 && nchannels_dst == 1 && ne3 == 1 &&
+            ne01 > 0 && ne01 <= 64 && ne01 < nsm && ne00 >= 4096 && (ne00 % QK8_0) == 0) {
+            float * sk_buf = nullptr;
+            uint32_t * sk_cnt = nullptr;
+            if (ctx.ensure_mmvf_splitk(stream, sk_buf, sk_cnt)) {
+                const int split_k = std::min(16, std::max(2, (2 * nsm + (int) ne01 - 1) / (int) ne01));
+                const dim3 grid((unsigned int) ne01, (unsigned int) split_k, 1);
+                const dim3 block(128, 1, 1);
+                const ggml_cuda_kernel_launch_params lp(grid, block, 0, stream);
+                const int64_t n_blocks = ne00 / QK8_0;
+                const auto launch_sk = [&](auto nt_tag) {
+                    constexpr int NT = decltype(nt_tag)::value;
+                    ggml_cuda_kernel_launch(mul_mat_vec_q8_0_splitk<NT>, lp,
+                        (const block_q8_0 *) src0->data, (const block_q8_1 *) src1_q8_1_ptr, dst_d,
+                        sk_buf, sk_cnt, n_blocks, s01, stride_col_y, stride_col_dst, split_k);
+                };
+                switch (ncols_dst) {
+                    case 1: launch_sk(std::integral_constant<int, 1>{}); break;
+                    case 2: launch_sk(std::integral_constant<int, 2>{}); break;
+                    case 3: launch_sk(std::integral_constant<int, 3>{}); break;
+                    case 4: launch_sk(std::integral_constant<int, 4>{}); break;
+                    case 5: launch_sk(std::integral_constant<int, 5>{}); break;
+                    case 6: launch_sk(std::integral_constant<int, 6>{}); break;
+                    case 7: launch_sk(std::integral_constant<int, 7>{}); break;
+                    case 8: launch_sk(std::integral_constant<int, 8>{}); break;
+                }
+                return;
+            }
         }
     }
 
