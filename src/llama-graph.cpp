@@ -1800,6 +1800,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     mctx             (params.mctx),
     cross            (params.cross),
     moe_cache        (params.moe_cache),
+    draft_mode       (params.draft_mode),
     hdmd             (model.hdmd.rot.empty() ? nullptr : &model.hdmd),
     layer_inp_dev    (params.layer_inp_dev),
     layer_inp_src    (params.layer_inp_src),
@@ -1931,7 +1932,7 @@ ggml_tensor * llm_graph_context::build_lora_mm(
     ggml_tensor * cur_mm = build_hadamard_input(w, cur);
     if (w == model.output && loras->empty() && get_weight_scale(w) == nullptr && get_input_scale(w) == nullptr) {
         auto [n_head, tail_start, n_tail] = llama_lm_head_shortlist(model.vocab);
-        if (moe_cache != nullptr && moe_cache->is_draft_mode()) {
+        if (draft_mode || (moe_cache != nullptr && moe_cache->is_draft_mode())) {
             static const int64_t draft_sl = [] {
                 const char * v = getenv("LLAMA_DRAFT_LM_HEAD_SHORTLIST");
                 return v && *v ? (int64_t) atoll(v) : 0;
@@ -2603,7 +2604,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // leave probs unbiased as it's later used to get expert weights
     ggml_tensor * selection_probs = probs;
     const bool rb_folds_exp_b = (selected_experts_in == nullptr && moe_cache != nullptr && il >= 0 &&
-            moe_cache->is_supergraph(il) && n_tokens <= moe_cache->supergraph_max_tok() &&
+            moe_cache->is_supergraph(il) && moe_cache->sg_active_for(n_tokens) &&
             moe_cache->route_bias_includes_exp_b(il, exp_probs_b));
     if (exp_probs_b != nullptr && !rb_folds_exp_b) {
         selection_probs = ggml_add(ctx0, probs, exp_probs_b);
@@ -2649,7 +2650,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Deterministic Cache-Aware Routing: nudge selection_probs toward VRAM-resident experts (weights still read unbiased probs)
     ggml_tensor * selection_probs_unmasked = selection_probs;
     if (selected_experts_in == nullptr && moe_cache != nullptr && il >= 0 &&
-            n_tokens <= (moe_cache->is_supergraph(il) ? moe_cache->supergraph_max_tok() : 8)) {
+            (moe_cache->is_supergraph(il) ? moe_cache->sg_active_for(n_tokens) : n_tokens <= 8)) {
         if (ggml_tensor * rb = moe_cache->route_bias(il); rb != nullptr && rb->ne[0] == n_expert) {
             if (moe_cache->is_supergraph(il)) {
                 // Additive {0.0f, -1.0f} mask preserves ggml_cuda_topk_moe_fusion
@@ -2696,7 +2697,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         ggml_tensor * weights_sum = ggml_sum_rows(ctx0, weights); // [1, n_tokens]
         cb(weights_sum, "ffn_moe_weights_sum", il);
 
-        const bool sg_masked = (moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() &&
+        const bool sg_masked = (moe_cache != nullptr && moe_cache->sg_active_for(n_tokens) &&
                                 moe_cache->is_supergraph(il) && !moe_cache->is_full_resident(il));
         if (arch == LLM_ARCH_DEEPSEEK41 && !sg_masked) {
             // model.py Gate.forward: weights / (sum + 1e-20); the sum can fall below the F16 clamp below
@@ -2704,11 +2705,13 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         } else if (hparams.expert_weights_norm_eps > 0.0f && !sg_masked) {
             weights_sum = ggml_scale_bias(ctx0, weights_sum, 1.0f, hparams.expert_weights_norm_eps);
         } else if (selected_experts_in == nullptr && n_tokens > 8 && moe_cache != nullptr &&
-                   n_tokens <= moe_cache->supergraph_max_tok() && moe_cache->is_supergraph(il) &&
+                   moe_cache->sg_active_for(n_tokens) && moe_cache->is_supergraph(il) &&
                    !moe_cache->is_full_resident(il) && selection_probs_unmasked != selection_probs &&
                    gating_op != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX_WEIGHT && arch != LLM_ARCH_GROVEMOE) {
             // SG_PROMPT prefill body: normalize by true unmasked top-k mass so OOD runner-ups aren't amplified into KV/GDN state
-            ggml_tensor * true_ids = ggml_argsort_top_k(ctx0, selection_probs_unmasked, n_expert_used);
+            ggml_tensor * true_sel = (rb_folds_exp_b && exp_probs_b != nullptr)
+                ? ggml_add(ctx0, selection_probs_unmasked, exp_probs_b) : selection_probs_unmasked;
+            ggml_tensor * true_ids = ggml_argsort_top_k(ctx0, true_sel, n_expert_used);
             ggml_tensor * true_w   = ggml_get_rows(ctx0, probs, true_ids);
             ggml_tensor * true_sum = ggml_sum_rows(ctx0, ggml_reshape_2d(ctx0, true_w, n_expert_used, n_tokens));
             weights_sum = ggml_clamp(ctx0, true_sum, 6.103515625e-5f, INFINITY);
@@ -2719,7 +2722,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 const char * v = getenv("LLAMA_MOE_CACHE_SG_DAMP");
                 return v && *v ? std::max(0.0f, (float) atof(v)) : 0.35f;
             }();
-            const float clamp_lo = (moe_cache != nullptr && n_tokens <= moe_cache->supergraph_max_tok() &&
+            const float clamp_lo = (moe_cache != nullptr && moe_cache->sg_active_for(n_tokens) &&
                                     moe_cache->is_supergraph(il) && !moe_cache->is_full_resident(il) && sg_damp > 0.0f)
                 ? sg_damp : 6.103515625e-5f;
             weights_sum = ggml_clamp(ctx0, weights_sum, clamp_lo, INFINITY);
@@ -2763,7 +2766,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         const int32_t d_la = moe_cache->lookahead_dist();
         const int32_t nl   = il + d_la;
         ggml_tensor * next_gate = (k_la > 0 && nl < (int32_t) model.layers.size() &&
-                !(n_tokens <= moe_cache->supergraph_max_tok() && (moe_cache->is_supergraph(il) || moe_cache->is_supergraph(nl)))) ? model.layers[nl].ffn_gate_inp : nullptr;
+                !(moe_cache->sg_active_for(n_tokens) && (moe_cache->is_supergraph(il) || moe_cache->is_supergraph(nl)))) ? model.layers[nl].ffn_gate_inp : nullptr;
         if (next_gate != nullptr && next_gate->buffer == gate_inp->buffer &&
                 next_gate->ne[0] == cur->ne[0] && next_gate->ne[1] == n_expert) {
             ggml_tensor * pred_logits = ggml_mul_mat(ctx0, next_gate, cur); // [n_expert, n_tokens]

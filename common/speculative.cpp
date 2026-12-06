@@ -259,6 +259,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         if (!ctx_dft) {
             throw std::runtime_error("draft-simple requires a draft context");
         }
+        llama_set_draft_mode(ctx_dft, true);
 
         zeros.assign(llama_model_n_embd_inp(llama_get_model(ctx_dft)), 0.0f);
 

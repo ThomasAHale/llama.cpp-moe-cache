@@ -473,10 +473,11 @@ static ggml_cuda_device_info ggml_cuda_init() {
 
 #endif  // defined(GGML_USE_HIP)
 #if defined(GGML_USE_HIP)
-        static const bool hip_force_spin = [] {
+        static const int hip_spin_env = [] {
             const char * v = getenv("GGML_CUDA_SPIN");
-            return v && atoi(v) != 0;
+            return v && *v ? atoi(v) : -1;
         }();
+        const bool hip_force_spin = (hip_spin_env > 0) || (hip_spin_env < 0 && GGML_CUDA_CC_IS_RDNA4(info.devices[id].cc));
         if (hip_force_spin) {
             (void) cudaSetDevice(physical_id);
             (void) cudaSetDeviceFlags(cudaDeviceScheduleSpin);

@@ -11,6 +11,7 @@
 #include "mmvq.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
+#include "quantize.cuh"
 #include "rope.cuh"
 #include "snake.cuh"
 #include "softcap.cuh"
@@ -4241,6 +4242,37 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fake_src1.data = src->data;
             ggml_cuda_mul_mat(*cuda_ctx, mm->src[0], &fake_src1, mm);
             return 1;
+        }
+        const size_t ts_src = src ? ggml_type_size(src->type) : 0;
+        const int cc = ggml_cuda_info().devices[cuda_ctx->device].cc;
+        const bool bad_pad = ggml_backend_buffer_get_usage(mm->src[0]->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
+            ggml_nbytes(mm->src[0]) != ggml_backend_buffer_get_alloc_size(mm->src[0]->buffer, mm->src[0]) && mm->src[0]->view_src;
+        if (src && mm->src[1] == node && node->type == src->type &&
+            (src->type == GGML_TYPE_F32 || src->type == GGML_TYPE_BF16) && mm->type == GGML_TYPE_F32 &&
+            src->nb[0] == ts_src && src->ne[3] == 1 && node->ne[2] == 1 && node->ne[3] == 1 &&
+            node->ne[0] == src->ne[0] * src->ne[1] && node->ne[1] == src->ne[2] &&
+            ggml_is_contiguous(node) && (src->ne[0] % QK8_1) == 0 &&
+            node->ne[0] == GGML_PAD(node->ne[0], MATRIX_ROW_PADDING) &&
+            ggml_get_src_scale(mm, 0) == nullptr && !bad_pad &&
+            !ggml_cuda_should_use_mmq_few(mm->src[0], node, nullptr, mm, cc) &&
+            ggml_cuda_should_use_mmvq(mm->src[0]->type, cc, node->ne[1]) &&
+            ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, &out_idx, 1)) {
+            const size_t q8_nbytes = (size_t) node->ne[1] * (size_t) node->ne[0] * sizeof(block_q8_1) / QK8_1;
+            const int slot = cuda_ctx->pick_q8_1_cache_slot(node->data);
+            if (void * cbuf = cuda_ctx->ensure_q8_1_cache_buf(q8_nbytes, cuda_ctx->stream(), slot)) {
+                quantize_row_q8_1_cuda(src->data, src->type, cbuf,
+                        src->ne[0], src->nb[1] / ts_src, src->nb[2] / ts_src, src->nb[3] / ts_src,
+                        src->ne[0], src->ne[1], src->ne[2], 1, cuda_ctx->stream());
+                auto & c = cuda_ctx->q8_1_cache[cuda_ctx->curr_stream_no][slot];
+                c.src_data = node->data; c.src_nbytes = ggml_nbytes(node); c.src_type = node->type;
+                c.ne10 = node->ne[0]; c.ne11 = node->ne[1]; c.ne12 = 1; c.ne13 = 1;
+                c.s11 = node->nb[1] / ts_src; c.s12 = node->nb[2] / ts_src; c.s13 = node->nb[3] / ts_src;
+                c.ne10_padded = node->ne[0]; c.flat_ne = node->ne[0] * node->ne[1];
+                c.valid = true; c.populated_in_op = false;
+                cuda_ctx->q8_1_cache_mru[cuda_ctx->curr_stream_no] = slot;
+                ggml_cuda_mul_mat_vec_q(*cuda_ctx, mm->src[0], node, nullptr, mm);
+                return 1;
+            }
         }
     }
 

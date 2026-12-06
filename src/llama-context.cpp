@@ -207,12 +207,18 @@ static bool llama_bi_eval_cb(ggml_tensor * t, bool ask, void * ud) {
     return true;
 }
 
-static std::tuple<int64_t, int64_t, int64_t> llama_ctx_lm_head_shortlist(const llama_vocab & vocab) {
-    static const int64_t n_req = [] {
+static std::tuple<int64_t, int64_t, int64_t> llama_ctx_lm_head_shortlist(const llama_vocab & vocab, bool is_draft = false) {
+    static const int64_t n_req_global = [] {
         const char * v = getenv("LLAMA_LM_HEAD_SHORTLIST");
         return v && *v ? (int64_t) atoi(v) : 0;
     }();
+    static const int64_t n_req_draft = [] {
+        const char * v = getenv("LLAMA_DRAFT_LM_HEAD_SHORTLIST");
+        return v && *v ? (int64_t) atoi(v) : 0;
+    }();
     const int64_t n_vocab = vocab.n_tokens();
+    int64_t n_req = (n_req_global > 0 && n_req_global < n_vocab) ? n_req_global : n_vocab;
+    if (is_draft && n_req_draft > 0 && n_req_draft < n_req) { n_req = n_req_draft; }
     if (n_req <= 0 || n_req >= n_vocab) { return { n_vocab, n_vocab, 0 }; }
     const int64_t min_special = std::min<int64_t>({
         vocab.token_eos() >= 0 ? (int64_t) vocab.token_eos() : n_vocab,
@@ -1331,7 +1337,7 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
         const int64_t row = output_resolve_row(idx);
         GGML_ASSERT(row < (int64_t) sampling.sampled.size);
         llama_token tok = sampling.sampled.data[row];
-        auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab);
+        auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab, draft_mode);
         if (n_head < tail_start && tok >= n_head) { tok += (llama_token) (tail_start - n_head); }
         return tok;
     } catch (const std::exception & err) {
@@ -1352,7 +1358,7 @@ float llama_context::get_sampled_pre_prob_ith(int32_t idx, llama_token * top1_id
         GGML_ASSERT(row < (int64_t) sampling.pre_prob.size);
         if (top1_id != nullptr && sampling.top1_id.has_data()) {
             llama_token t1 = sampling.top1_id.data[row];
-            auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab);
+            auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab, draft_mode);
             if (n_head < tail_start && t1 >= n_head) { t1 += (llama_token) (tail_start - n_head); }
             *top1_id = t1;
         }
@@ -1971,7 +1977,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * gf  = res->get_gf();
 
     const bool use_small = (n_outputs > 0 &&
-                            n_outputs == ubatch.n_tokens &&
+                            (n_outputs == ubatch.n_tokens || (draft_mode && n_outputs == 1)) &&
                             small_idx > 0 &&
                             small_idx < N_SCHED_SMALL &&
                             !cparams.training &&
@@ -2645,7 +2651,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 if (n_short == n_vocab) {
                     ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
                 } else {
-                    auto [n_head_cfg, tail_start, n_tail] = llama_ctx_lm_head_shortlist(vocab);
+                    auto [n_head_cfg, tail_start, n_tail] = llama_ctx_lm_head_shortlist(vocab, draft_mode);
                     const int64_t n_head = (n_short - n_tail > 0 && n_short - n_tail <= tail_start) ? (n_short - n_tail) : n_head_cfg;
                     for (int64_t o = 0; o < n_outputs; ++o) {
                         if (n_head < n_head_cfg) {
@@ -2983,7 +2989,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
 
     logits = has_logits ? buffer_view<float>{output_base, logits.size} : buffer_view<float>{nullptr, 0};
     if (has_logits && logits.data != nullptr) {
-        auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab);
+        auto [n_head, tail_start, n_tail] = llama_ctx_lm_head_shortlist(model.vocab, draft_mode);
         if (n_head < tail_start) {
             std::fill_n(logits.data, logits.size, -INFINITY);
         }
@@ -3391,6 +3397,7 @@ llm_graph_params llama_context::graph_params(
         /*.n_outputs   =*/ n_outputs,
         /*.cb          =*/ graph_get_cb(target),
         /*.res         =*/ res,
+        /*.draft_mode  =*/ draft_mode,
     };
 }
 

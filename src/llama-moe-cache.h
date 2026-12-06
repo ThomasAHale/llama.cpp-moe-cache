@@ -69,6 +69,7 @@ public:
     bool is_supergraph(int32_t il) const;
     bool is_full_resident(int32_t il) const;
     int64_t supergraph_max_tok() const;
+    bool sg_active_for(int64_t n_tokens) const;
     // Self-speculative pure-GPU draft mode (all MoE layers run GPU-only Super-Graph during draft)
     void set_draft_mode(bool value);
     bool is_draft_mode() const;
