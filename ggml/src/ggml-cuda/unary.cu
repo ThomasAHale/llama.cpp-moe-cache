@@ -242,7 +242,69 @@ void ggml_cuda_op_gelu_quick(ggml_backend_cuda_context & ctx, ggml_tensor * dst)
     ggml_cuda_op_unary<op_gelu_quick>(ctx, dst);
 }
 
+static __global__ void silu_q8_1_f32(
+        const float * __restrict__ src,
+        float * __restrict__       dst,
+        block_q8_1 * __restrict__  q8_dst,
+        const int                  ncols,
+        const int                  ncols_padded) {
+    const int row  = blockIdx.y;
+    const int col  = blockIdx.x * blockDim.x + threadIdx.x;
+    if (col >= ncols_padded) {
+        return;
+    }
+    const int lane = threadIdx.x & (QK8_1 - 1);
+    float v = 0.0f;
+    if (col < ncols) {
+        v = op_silu(src[(size_t) row * ncols + col]);
+        dst[(size_t) row * ncols + col] = v;
+    }
+    float amax = warp_reduce_max<QK8_1>(fabsf(v));
+    const float d = amax / 127.0f;
+    const int q = (amax > 0.0f) ? (int) lrintf(v / d) : 0;
+    const float sum = warp_reduce_sum<QK8_1>((float) q) * d;
+    block_q8_1 * bq = q8_dst + (size_t) row * (ncols_padded / QK8_1) + (col / QK8_1);
+    bq->qs[lane] = (int8_t) q;
+    if (lane == 0) {
+        bq->ds = make_half2(__float2half(d), __float2half(sum));
+    }
+}
+
 void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const int64_t nrows = ggml_nrows(dst);
+    const int64_t ncols = dst->ne[0];
+    if (WARP_SIZE == QK8_1 && src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(src0) && ggml_is_contiguous(dst) &&
+        ncols >= QK8_1 && (ncols % QK8_1 == 0) && nrows <= 8) {
+        const int64_t ncols_padded = GGML_PAD(ncols, MATRIX_ROW_PADDING);
+        const size_t q8_nbytes = (size_t) nrows * (size_t) (ncols_padded / QK8_1) * sizeof(block_q8_1);
+        const int q8_slot = ctx.pick_q8_1_cache_slot(dst->data);
+        block_q8_1 * q8_1_d = (block_q8_1 *) ctx.ensure_q8_1_cache_buf(q8_nbytes, ctx.stream(), q8_slot);
+        if (q8_1_d != nullptr) {
+            constexpr int bs = 256;
+            const dim3 grid((unsigned int) ((ncols_padded + bs - 1) / bs), (unsigned int) nrows, 1);
+            silu_q8_1_f32<<<grid, bs, 0, ctx.stream()>>>(
+                (const float *) src0->data, (float *) dst->data, q8_1_d, (int) ncols, (int) ncols_padded);
+            auto & cache = ctx.q8_1_cache[ctx.curr_stream_no][q8_slot];
+            cache.src_data        = dst->data;
+            cache.src_nbytes      = ggml_nbytes(dst);
+            cache.src_type        = dst->type;
+            cache.ne10            = dst->ne[0];
+            cache.ne11            = dst->ne[1];
+            cache.ne12            = dst->ne[2];
+            cache.ne13            = dst->ne[3];
+            cache.s11             = dst->nb[1] / sizeof(float);
+            cache.s12             = dst->nb[2] / sizeof(float);
+            cache.s13             = dst->nb[3] / sizeof(float);
+            cache.ne10_padded     = ncols_padded;
+            cache.flat_ne         = (ncols == ncols_padded) ? (ncols * nrows) : 0;
+            cache.valid           = true;
+            cache.populated_in_op = true;
+            ctx.q8_1_cache_mru[ctx.curr_stream_no] = q8_slot;
+            return;
+        }
+    }
     ggml_cuda_op_unary<op_silu>(ctx, dst);
 }
 

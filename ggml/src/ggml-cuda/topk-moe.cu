@@ -738,6 +738,202 @@ static __global__ void topk_moe_cuda_512_r1(const float *                logits,
     topk_moe_512_r1_body<has_bias>(logits, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, slot_map, slots_out);
 }
 
+// 4-warp Wave32 single-row softmax + top-k for n_experts == 256 (Qwen 4, DeepSeek-V3/R1, etc.): 2 experts/thread
+template <bool has_bias>
+static __device__ __forceinline__ void topk_moe_256_r1_body(const float * __restrict__   logits,
+                                                            float * __restrict__         weights,
+                                                            int32_t * __restrict__       ids,
+                                                            const float * __restrict__   bias,
+                                                            const int                    n_expert_used,
+                                                            const float                  clamp_val,
+                                                            const float                  scale_val,
+                                                            const topk_moe_config        config,
+                                                            const int32_t * __restrict__ slot_map,
+                                                            int32_t * __restrict__       slots_out,
+                                                            float * __restrict__         cpy_dst) {
+    const int tid  = threadIdx.x; // 0..127 (4 warps x 32 lanes)
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    __shared__ float   s_val[2][4];
+    __shared__ int     s_idx[2][4];
+    __shared__ float   s_wt_sel;
+    __shared__ int32_t s_out_id[32];
+    __shared__ float   s_out_wt[32];
+
+    const int e0 = tid;
+    const int e1 = tid + 128;
+
+    float v0 = ggml_ldcg(&logits[e0]); if (__isnanf(v0)) { v0 = -INFINITY; }
+    float v1 = ggml_ldcg(&logits[e1]); if (__isnanf(v1)) { v1 = -INFINITY; }
+
+    float tmax = warp_reduce_max<32>(fmaxf(v0, v1));
+    if (lane == 0) { s_val[0][warp] = tmax; }
+    __syncthreads();
+    const float bmax = fmaxf(fmaxf(s_val[0][0], s_val[0][1]), fmaxf(s_val[0][2], s_val[0][3]));
+
+    v0 = expf(v0 - bmax);
+    v1 = expf(v1 - bmax);
+
+    float tsum = warp_reduce_sum<32>(v0 + v1);
+    if (lane == 0) { s_val[1][warp] = tsum; }
+    __syncthreads();
+    const float sum_all = s_val[1][0] + s_val[1][1] + s_val[1][2] + s_val[1][3];
+    const float inv_sum = (sum_all > 0.0f) ? (1.0f / sum_all) : 0.0f;
+    v0 *= inv_sum; v1 *= inv_sum;
+    if (__isnanf(v0)) { v0 = 0.0f; }
+    if (__isnanf(v1)) { v1 = 0.0f; }
+
+    if (cpy_dst != nullptr) {
+        const float o0 = cpy_dst[e0]; cpy_dst[e0] = (isfinite(o0) ? 0.90f * o0 : 0.0f) + v0;
+        const float o1 = cpy_dst[e1]; cpy_dst[e1] = (isfinite(o1) ? 0.90f * o1 : 0.0f) + v1;
+    }
+
+    float s0 = has_bias ? (v0 + bias[e0]) : v0;
+    float s1 = has_bias ? (v1 + bias[e1]) : v1;
+    if (__isnanf(s0)) { s0 = -FLT_MAX; }
+    if (__isnanf(s1)) { s1 = -FLT_MAX; }
+
+    float wt_sum = 0.0f;
+    for (int k = 0; k < n_expert_used; ++k) {
+        const int buf = k & 1;
+        float mv = s0; int me = e0;
+        if (s1 > mv) { mv = s1; me = e1; }
+#pragma unroll
+        for (int mask = 16; mask > 0; mask >>= 1) {
+            const float ov = ggml_cuda_shfl_xor(mv, mask, 32);
+            const int   oe = ggml_cuda_shfl_xor(me, mask, 32);
+            if (ov > mv || (ov == mv && oe < me)) { mv = ov; me = oe; }
+        }
+        if (lane == 0) { s_val[buf][warp] = mv; s_idx[buf][warp] = me; }
+        __syncthreads();
+
+        float gv = s_val[buf][0]; int ge = s_idx[buf][0];
+#pragma unroll
+        for (int w = 1; w < 4; ++w) {
+            const float ov = s_val[buf][w];
+            const int   oe = s_idx[buf][w];
+            if (ov > gv || (ov == gv && oe < ge)) { gv = ov; ge = oe; }
+        }
+        if (e0 == ge)      { s0 = -INFINITY; if constexpr (has_bias) { s_wt_sel = v0; } }
+        else if (e1 == ge) { s1 = -INFINITY; if constexpr (has_bias) { s_wt_sel = v1; } }
+
+        float sel_w = gv;
+        if constexpr (has_bias) {
+            __syncthreads();
+            sel_w = s_wt_sel;
+        }
+        if (tid == 0) {
+            s_out_id[k] = ge;
+            s_out_wt[k] = sel_w;
+            if (config.with_norm) { wt_sum += sel_w; }
+        }
+    }
+    __shared__ float s_inv_norm;
+    if (tid == 0) {
+        float inv_norm = scale_val;
+        if (config.with_norm) {
+            const float denom = (config.norm_bias != 0.0f) ? (wt_sum + config.norm_bias) : fmaxf(wt_sum, clamp_val);
+            inv_norm = (denom != 0.0f) ? (scale_val / denom) : 0.0f;
+        }
+        s_inv_norm = inv_norm;
+    }
+    __syncthreads();
+    if (tid < n_expert_used) {
+        const int32_t id = s_out_id[tid];
+        ids[tid] = id;
+        weights[tid] = s_out_wt[tid] * s_inv_norm;
+        if (slots_out != nullptr && slot_map != nullptr) {
+            slots_out[tid] = (id >= 0) ? slot_map[id] : -1;
+        }
+    }
+}
+
+// Fused F32 router GEMV ([K, n_experts] x [K, 1]) + optional CPY + 4-warp topk_moe (n_experts/8 blocks x 128 threads, 2 rows/warp)
+template <bool has_bias, int n_experts>
+static __global__ void fused_router_f32_topk_r1(const float * __restrict__   W,
+                                                const float * __restrict__   X,
+                                                float *                      logits_out,
+                                                float * __restrict__         cpy_dst,
+                                                uint32_t *                   done_cnt,
+                                                const int                    K,
+                                                float *                      weights,
+                                                int32_t *                    ids,
+                                                const float * __restrict__   bias,
+                                                const int                    n_expert_used,
+                                                const float                  clamp_val,
+                                                const float                  scale_val,
+                                                const topk_moe_config        config,
+                                                const int32_t * __restrict__ slot_map,
+                                                int32_t * __restrict__       slots_out,
+                                                const int32_t *              skip_flag) {
+    const int tid = threadIdx.x;
+    if (skip_flag != nullptr && ggml_ldcg(skip_flag) != 0) {
+        if (blockIdx.x == 0 && tid < n_expert_used) {
+            ids[tid] = -1;
+            if (slots_out != nullptr) { slots_out[tid] = -1; }
+            weights[tid] = 0.0f;
+        }
+        return;
+    }
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const int k4   = K >> 2;
+    const float4 * x4 = (const float4 *) X;
+
+    if constexpr (n_experts == 256) {
+        // 64 blocks x 4 warps = 256 warps (1 row/warp, fills all 64 CUs on R9700 / 46 SMs on 4070)
+        const int r0 = blockIdx.x * 4 + warp;
+        const float4 * w0 = (const float4 *) (W + (size_t) r0 * K);
+        float s0 = 0.0f;
+        for (int j = lane; j < k4; j += 32) {
+            const float4 xv  = x4[j];
+            const float4 w0v = w0[j];
+            s0 += w0v.x * xv.x + w0v.y * xv.y + w0v.z * xv.z + w0v.w * xv.w;
+        }
+        s0 = warp_reduce_sum<32>(s0);
+        if (lane == 0) {
+            logits_out[r0] = s0;
+        }
+    } else {
+        // 64 blocks x 4 warps x 2 rows/warp = 512 rows
+        const int r0 = blockIdx.x * 8 + warp * 2;
+        const float4 * w0 = (const float4 *) (W + (size_t) (r0 + 0) * K);
+        const float4 * w1 = (const float4 *) (W + (size_t) (r0 + 1) * K);
+        float s0 = 0.0f, s1 = 0.0f;
+        for (int j = lane; j < k4; j += 32) {
+            const float4 xv  = x4[j];
+            const float4 w0v = w0[j];
+            const float4 w1v = w1[j];
+            s0 += w0v.x * xv.x + w0v.y * xv.y + w0v.z * xv.z + w0v.w * xv.w;
+            s1 += w1v.x * xv.x + w1v.y * xv.y + w1v.z * xv.z + w1v.w * xv.w;
+        }
+        s0 = warp_reduce_sum<32>(s0);
+        s1 = warp_reduce_sum<32>(s1);
+        if (lane == 0) {
+            logits_out[r0 + 0] = s0;
+            logits_out[r0 + 1] = s1;
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    __shared__ bool s_is_last;
+    if (tid == 0) {
+        const uint32_t prev = atomicAdd(done_cnt, 1u);
+        s_is_last = (prev == 63u);
+        if (s_is_last) { *done_cnt = 0u; }
+    }
+    __syncthreads();
+    if (!s_is_last) { return; }
+    __threadfence();
+
+    if constexpr (n_experts == 256) {
+        topk_moe_256_r1_body<has_bias>(logits_out, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, slot_map, slots_out, cpy_dst);
+    } else {
+        topk_moe_512_r1_body<has_bias>(logits_out, weights, ids, bias, n_expert_used, clamp_val, scale_val, config, slot_map, slots_out, cpy_dst);
+    }
+}
+
 // Fused Q8_0 router GEMV ([ne00, 512] x [ne00, 1]) + optional CPY + 4-warp topk_moe_512_r1 (64 blocks x 128 threads, 2 rows/warp)
 template <bool has_bias>
 static __global__ void fused_router_q8_0_topk_512_r1(const block_q8_0 * __restrict__ W,
@@ -1096,46 +1292,49 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
     cudaStream_t stream = ctx.stream();
     uint32_t * done_cnt = ctx.ensure_router_done_cnt(stream);
     GGML_ASSERT(done_cnt != nullptr);
-    GGML_ASSERT(w_router->ne[1] == 512 && logits_out->ne[0] == 512 &&
-                (w_router->type == GGML_TYPE_Q8_0 || w_router->type == GGML_TYPE_Q4_K));
+    const int n_experts = (int) w_router->ne[1];
+    GGML_ASSERT((n_experts == 256 || n_experts == 512) && logits_out->ne[0] == n_experts &&
+                (w_router->type == GGML_TYPE_F32 || w_router->type == GGML_TYPE_Q8_0 || w_router->type == GGML_TYPE_Q4_K));
 
     const block_q8_1 * x_q8_1 = nullptr;
     ggml_cuda_pool_alloc<char> x_q8_1_pool(ctx.pool());
-    const int64_t ne10_pad = GGML_PAD(x_in->ne[0], MATRIX_ROW_PADDING);
-    const size_t q8_bytes = (size_t) (ne10_pad / QK8_1) * sizeof(block_q8_1);
-    for (int slot = 0; slot < ggml_backend_cuda_context::Q8_1_CACHE_SLOTS; ++slot) {
-        const auto & c = ctx.q8_1_cache[ctx.curr_stream_no][slot];
-        if (c.valid && c.buf != nullptr && c.buf_size >= q8_bytes &&
-            c.src_data == x_in->data && c.src_type == x_in->type &&
-            c.ne10 == x_in->ne[0] && c.ne11 == 1 && c.ne12 == 1 && c.ne13 == 1 &&
-            c.ne10_padded == ne10_pad) {
-            x_q8_1 = (const block_q8_1 *) c.buf;
-            ctx.q8_1_cache_mru[ctx.curr_stream_no] = slot;
-            break;
+    if (w_router->type != GGML_TYPE_F32) {
+        const int64_t ne10_pad = GGML_PAD(x_in->ne[0], MATRIX_ROW_PADDING);
+        const size_t q8_bytes = (size_t) (ne10_pad / QK8_1) * sizeof(block_q8_1);
+        for (int slot = 0; slot < ggml_backend_cuda_context::Q8_1_CACHE_SLOTS; ++slot) {
+            const auto & c = ctx.q8_1_cache[ctx.curr_stream_no][slot];
+            if (c.valid && c.buf != nullptr && c.buf_size >= q8_bytes &&
+                c.src_data == x_in->data && c.src_type == x_in->type &&
+                c.ne10 == x_in->ne[0] && c.ne11 == 1 && c.ne12 == 1 && c.ne13 == 1 &&
+                c.ne10_padded == ne10_pad) {
+                x_q8_1 = (const block_q8_1 *) c.buf;
+                ctx.q8_1_cache_mru[ctx.curr_stream_no] = slot;
+                break;
+            }
         }
-    }
-    if (x_q8_1 == nullptr) {
-        const int slot = ctx.pick_q8_1_cache_slot(x_in->data);
-        void * dst_q8 = ctx.ensure_q8_1_cache_buf(q8_bytes, stream, slot);
-        const int64_t ts = (int64_t) ggml_type_size(x_in->type);
-        if (dst_q8 != nullptr) {
-            quantize_row_q8_1_cuda(x_in->data, x_in->type, dst_q8,
-                x_in->ne[0], x_in->nb[1] / ts, x_in->nb[2] / ts, x_in->nb[3] / ts,
-                ne10_pad, 1, 1, 1, stream);
-            auto & c = ctx.q8_1_cache[ctx.curr_stream_no][slot];
-            c.src_data = x_in->data; c.src_nbytes = ggml_nbytes(x_in); c.src_type = x_in->type;
-            c.ne10 = x_in->ne[0]; c.ne11 = 1; c.ne12 = 1; c.ne13 = 1;
-            c.s11 = x_in->nb[1] / ts; c.s12 = x_in->nb[2] / ts; c.s13 = x_in->nb[3] / ts;
-            c.ne10_padded = ne10_pad; c.flat_ne = (x_in->ne[0] == ne10_pad) ? x_in->ne[0] : 0;
-            c.valid = true; c.populated_in_op = false;
-            ctx.q8_1_cache_mru[ctx.curr_stream_no] = slot;
-            x_q8_1 = (const block_q8_1 *) dst_q8;
-        } else {
-            x_q8_1_pool.alloc(q8_bytes);
-            quantize_row_q8_1_cuda(x_in->data, x_in->type, x_q8_1_pool.get(),
-                x_in->ne[0], x_in->nb[1] / ts, x_in->nb[2] / ts, x_in->nb[3] / ts,
-                ne10_pad, 1, 1, 1, stream);
-            x_q8_1 = (const block_q8_1 *) x_q8_1_pool.get();
+        if (x_q8_1 == nullptr) {
+            const int slot = ctx.pick_q8_1_cache_slot(x_in->data);
+            void * dst_q8 = ctx.ensure_q8_1_cache_buf(q8_bytes, stream, slot);
+            const int64_t ts = (int64_t) ggml_type_size(x_in->type);
+            if (dst_q8 != nullptr) {
+                quantize_row_q8_1_cuda(x_in->data, x_in->type, dst_q8,
+                    x_in->ne[0], x_in->nb[1] / ts, x_in->nb[2] / ts, x_in->nb[3] / ts,
+                    ne10_pad, 1, 1, 1, stream);
+                auto & c = ctx.q8_1_cache[ctx.curr_stream_no][slot];
+                c.src_data = x_in->data; c.src_nbytes = ggml_nbytes(x_in); c.src_type = x_in->type;
+                c.ne10 = x_in->ne[0]; c.ne11 = 1; c.ne12 = 1; c.ne13 = 1;
+                c.s11 = x_in->nb[1] / ts; c.s12 = x_in->nb[2] / ts; c.s13 = x_in->nb[3] / ts;
+                c.ne10_padded = ne10_pad; c.flat_ne = (x_in->ne[0] == ne10_pad) ? x_in->ne[0] : 0;
+                c.valid = true; c.populated_in_op = false;
+                ctx.q8_1_cache_mru[ctx.curr_stream_no] = slot;
+                x_q8_1 = (const block_q8_1 *) dst_q8;
+            } else {
+                x_q8_1_pool.alloc(q8_bytes);
+                quantize_row_q8_1_cuda(x_in->data, x_in->type, x_q8_1_pool.get(),
+                    x_in->ne[0], x_in->nb[1] / ts, x_in->nb[2] / ts, x_in->nb[3] / ts,
+                    ne10_pad, 1, 1, 1, stream);
+                x_q8_1 = (const block_q8_1 *) x_q8_1_pool.get();
+            }
         }
     }
 
@@ -1209,7 +1408,30 @@ void ggml_cuda_op_router_q8_0_topk_moe(ggml_backend_cuda_context &     ctx,
         skip_flag = ggml_cuda_get_ffn_skip_flag(ctx);
     }
 
-    if (w_router->type == GGML_TYPE_Q4_K) {
+    if (w_router->type == GGML_TYPE_F32) {
+        const int K = (int) w_router->ne[0];
+        if (n_experts == 256) {
+            if (bias) {
+                fused_router_f32_topk_r1<true, 256><<<64, 128, 0, stream>>>(
+                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
+                    (float *) weights->data, (int32_t *) ids->data, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
+            } else {
+                fused_router_f32_topk_r1<false, 256><<<64, 128, 0, stream>>>(
+                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
+                    (float *) weights->data, (int32_t *) ids->data, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
+            }
+        } else {
+            if (bias) {
+                fused_router_f32_topk_r1<true, 512><<<64, 128, 0, stream>>>(
+                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
+                    (float *) weights->data, (int32_t *) ids->data, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
+            } else {
+                fused_router_f32_topk_r1<false, 512><<<64, 128, 0, stream>>>(
+                    (const float *) w_router->data, (const float *) x_in->data, (float *) logits_out->data, cpy_d, done_cnt, K,
+                    (float *) weights->data, (int32_t *) ids->data, bias_d, n_expert_used, clamp_val, scale_val, config, slot_map_d, slots_out_d, skip_flag);
+            }
+        }
+    } else if (w_router->type == GGML_TYPE_Q4_K) {
         if (bias) {
             fused_router_q4_k_topk_512_r1<true><<<64, 128, 0, stream>>>(
                 (const block_q4_K *) w_router->data, x_q8_1, (float *) logits_out->data, cpy_d, done_cnt, n_blocks,

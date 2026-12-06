@@ -2379,12 +2379,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // Fused Q8_0 router MUL_MAT ([ne00, 512] x [ne00, 1]) + optional CPY + topk_moe + optional slot_map GET_ROWS (-90 launches/tok)
+    // Fused F32/Q8_0/Q4_K router MUL_MAT ([ne00, 256|512] x [ne00, 1]) + optional CPY + topk_moe + optional slot_map GET_ROWS
     if (node->op == GGML_OP_MUL_MAT && !scaled_mm && !cuda_ctx->in_concurrent_event &&
             ggml_cuda_info().devices[cuda_ctx->device].warp_size == 32 &&
             node->src[0] && node->src[1] &&
-            node->src[0]->type == GGML_TYPE_Q8_0 && node->src[0]->ne[1] == 512 &&
-            (node->src[0]->ne[0] % QK8_0) == 0 && ggml_is_contiguous(node->src[0]) &&
+            ((node->src[0]->type == GGML_TYPE_F32 && (node->src[0]->ne[0] % 4) == 0 && (node->src[0]->ne[1] == 256 || node->src[0]->ne[1] == 512)) ||
+             (node->src[0]->type == GGML_TYPE_Q8_0 && (node->src[0]->ne[0] % QK8_0) == 0 && node->src[0]->ne[1] == 512) ||
+             (node->src[0]->type == GGML_TYPE_Q4_K && (node->src[0]->ne[0] % QK_K) == 0 && node->src[0]->ne[1] == 512)) &&
+            ggml_is_contiguous(node->src[0]) &&
             node->src[1]->type == GGML_TYPE_F32 && node->src[1]->ne[1] == 1 &&
             node->src[1]->ne[2] == 1 && node->src[1]->ne[3] == 1 && ggml_is_contiguous(node->src[1]) &&
             node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && !node->view_src &&
@@ -2453,7 +2455,7 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                         ggml_tensor * cand_slots = cgraph->nodes[cand_gr];
                         const ggml_tensor * cand_smap = cand_slots->src[0];
                         if (cand_smap && cand_smap->type == GGML_TYPE_I32 && cand_slots->type == GGML_TYPE_I32 &&
-                            cand_smap->ne[0] == 1 && cand_smap->ne[1] == 512 && cand_smap->ne[2] == 1 && cand_smap->ne[3] == 1 &&
+                            cand_smap->ne[0] == 1 && cand_smap->ne[1] == node->src[0]->ne[1] && cand_smap->ne[2] == 1 && cand_smap->ne[3] == 1 &&
                             ggml_is_contiguous(cand_smap) && ggml_is_contiguous(cand_slots) &&
                             ggml_nelements(cand_slots) == weights->ne[1]) {
                             if (has_cont) { ops_all.push_back(GGML_OP_CONT); }
@@ -3830,8 +3832,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
 
         // Keep inputs alive for Fused Q8_0 router MUL_MAT + [CPY] + topk_moe + [slot_map GET_ROWS].
         if (cgraph->nodes[i]->op == GGML_OP_MUL_MAT &&
-                cgraph->nodes[i]->src[0] && cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 &&
-                cgraph->nodes[i]->src[0]->ne[1] == 512 &&
+                cgraph->nodes[i]->src[0] &&
+                ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_F32 && (cgraph->nodes[i]->src[0]->ne[1] == 256 || cgraph->nodes[i]->src[0]->ne[1] == 512)) ||
+                 ((cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q8_0 || cgraph->nodes[i]->src[0]->type == GGML_TYPE_Q4_K) && cgraph->nodes[i]->src[0]->ne[1] == 512)) &&
                 cgraph->nodes[i]->src[1] && cgraph->nodes[i]->src[1]->ne[1] == 1 &&
                 i + 2 < cgraph->n_nodes) {
             const bool has_cpy_view = i + 2 < cgraph->n_nodes &&
