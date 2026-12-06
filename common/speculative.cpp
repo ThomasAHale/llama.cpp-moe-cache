@@ -2942,6 +2942,7 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
         constexpr float alpha = 0.25f;
         sinfo.ema_acc = (1.0f - alpha) * sinfo.ema_acc + alpha * (float) n_accepted;
 
+        static const bool fast_ngram = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_FAST"); return v && atoi(v) != 0; }();
         if (n_accepted > 0) {
             sinfo.miss_streak = 0;
             sinfo.hit_streak++;
@@ -2950,13 +2951,13 @@ struct common_speculative_impl_ngram_cache : public common_speculative_impl {
             } else if (sinfo.ema_acc >= 1.00f || sinfo.cur_n_draft == 1) {
                 sinfo.cur_n_draft = std::min<uint16_t>(sinfo.cur_n_draft + 1, n_draft);
             }
+            const uint32_t min_cd = fast_ngram ? 2u : 8u;
             if (n_accepted >= 2 || sinfo.hit_streak >= 2) {
-                sinfo.cooldown_len = 8;
+                sinfo.cooldown_len = min_cd;
             } else {
-                sinfo.cooldown_len = std::max<uint32_t>(8u, sinfo.cooldown_len / 2);
+                sinfo.cooldown_len = std::max<uint32_t>(min_cd, sinfo.cooldown_len / 2);
             }
         } else {
-            static const bool fast_ngram = [] { const char * v = getenv("LLAMA_SPEC_NGRAM_FAST"); return v && atoi(v) != 0; }();
             sinfo.hit_streak = 0;
             sinfo.miss_streak++;
             sinfo.cur_n_draft = std::max<uint16_t>(fast_ngram ? 2 : 1, sinfo.cur_n_draft - 1);

@@ -1273,7 +1273,9 @@ struct llama_moe_cache::impl {
     }
     static bool is_gpu_requant_pair(ggml_type dst_t, ggml_type src_t) {
         return (dst_t == GGML_TYPE_Q3_K || dst_t == GGML_TYPE_Q2_K) &&
-               (src_t == GGML_TYPE_Q4_K || src_t == GGML_TYPE_Q5_K || src_t == GGML_TYPE_Q6_K);
+               (src_t == GGML_TYPE_Q4_K || src_t == GGML_TYPE_Q5_K || src_t == GGML_TYPE_Q6_K ||
+                src_t == GGML_TYPE_IQ4_XS || src_t == GGML_TYPE_MXFP4 ||
+                (dst_t == GGML_TYPE_Q2_K && src_t == GGML_TYPE_Q3_K));
     }
     // Deterministic Cache-Aware Routing (near-lossless): LLAMA_MOE_CACHE_ROUTE_BIAS=alpha (e.g. 0.05..1.00)
     const float   route_bias_alpha = [] { const char * v = getenv("LLAMA_MOE_CACHE_ROUTE_BIAS"); return v && *v ? std::max(0.0f, (float) atof(v)) : 0.0f; }();

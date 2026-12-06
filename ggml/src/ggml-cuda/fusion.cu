@@ -219,10 +219,10 @@ static bool ggml_cuda_match_shared_expert(const ggml_cgraph * graph, int routed_
     const ggml_tensor * weight = up->src[0];
     const ggml_tensor * shared_weight = shared_up->src[0];
     const bool same_or_mixed = (weight->type == shared_weight->type && weight->nb[1] == shared_weight->nb[1]) ||
-                               (weight->type == GGML_TYPE_Q3_K && shared_weight->type == GGML_TYPE_Q4_K) ||
-                               ((weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K) &&
+                               ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K) && shared_weight->type == GGML_TYPE_Q4_K) ||
+                               ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K) &&
                                 shared_weight->type == GGML_TYPE_Q6_K) ||
-                               ((weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K) &&
+                               ((weight->type == GGML_TYPE_Q2_K || weight->type == GGML_TYPE_Q3_K || weight->type == GGML_TYPE_Q4_K || weight->type == GGML_TYPE_Q6_K) &&
                                 shared_weight->type == GGML_TYPE_Q8_0);
     if (input->op != GGML_OP_RESHAPE || input->src[0] != shared_up->src[1] ||
             input->ne[1] != 1 || input->ne[3] != 1 || !ggml_is_contiguous(input) ||
@@ -2383,25 +2383,30 @@ static bool ggml_cuda_match_dsv4_hc_post_rms_norm(
     return true;
 }
 
-static bool ggml_cuda_match_affine_sigmoid_scale(const ggml_cgraph * cgraph, int i, bool check_runtime) {
-    if (i < 0 || i + 3 >= cgraph->n_nodes) {
-        return false;
+static int ggml_cuda_match_affine_sigmoid_scale(const ggml_cgraph * cgraph, int i, bool check_runtime) {
+    if (i < 0 || i + 3 >= cgraph->n_nodes || cgraph->nodes[i]->op != GGML_OP_MUL) {
+        return 0;
     }
-    const ggml_op ops[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
-    const int out_idx = i + 3;
-    if (!ggml_can_fuse_subgraph(cgraph, i, 4, ops, &out_idx, 1)) {
-        return false;
+    const bool has_view = (i + 4 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_VIEW);
+    const int n_ops   = has_view ? 5 : 4;
+    const int add_idx = has_view ? i + 2 : i + 1;
+    const int sig_idx = add_idx + 1;
+    const int sc_idx  = add_idx + 2;
+    const ggml_op ops4[4] = { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+    const ggml_op ops5[5] = { GGML_OP_MUL, GGML_OP_VIEW, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE };
+    if (!ggml_can_fuse_subgraph(cgraph, i, n_ops, has_view ? ops5 : ops4, &sc_idx, 1)) {
+        return 0;
     }
     const ggml_tensor * mul_node   = cgraph->nodes[i];
-    const ggml_tensor * add_node   = cgraph->nodes[i + 1];
-    const ggml_tensor * sig_node   = cgraph->nodes[i + 2];
-    const ggml_tensor * scale_node = cgraph->nodes[i + 3];
+    const ggml_tensor * add_node   = cgraph->nodes[add_idx];
+    const ggml_tensor * sig_node   = cgraph->nodes[sig_idx];
+    const ggml_tensor * scale_node = cgraph->nodes[sc_idx];
     if (ggml_get_unary_op(sig_node) != GGML_UNARY_OP_SIGMOID) {
-        return false;
+        return 0;
     }
     if ((add_node->src[0] != mul_node && add_node->src[1] != mul_node) ||
         sig_node->src[0] != add_node || scale_node->src[0] != sig_node) {
-        return false;
+        return 0;
     }
     const ggml_tensor * x = mul_node->src[0];
     const ggml_tensor * s = mul_node->src[1];
@@ -2411,12 +2416,12 @@ static bool ggml_cuda_match_affine_sigmoid_scale(const ggml_cgraph * cgraph, int
         mul_node->type != GGML_TYPE_F32 || add_node->type != GGML_TYPE_F32 ||
         sig_node->type != GGML_TYPE_F32 || scale_node->type != GGML_TYPE_F32 ||
         !ggml_are_same_shape(x, mul_node) || !ggml_are_same_shape(mul_node, scale_node)) {
-        return false;
+        return 0;
     }
-    if (check_runtime && !ggml_cuda_check_fusion_memory_ranges(cgraph, i, 4, &out_idx, 1)) {
-        return false;
+    if (check_runtime && !ggml_cuda_check_fusion_memory_ranges(cgraph, i, n_ops, &sc_idx, 1)) {
+        return 0;
     }
-    return true;
+    return n_ops;
 }
 
 static bool ggml_cuda_match_softmax_pool_dim1(
@@ -2550,9 +2555,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && ggml_is_contiguous_2(rw) &&
             sx != node && sx->view_src != node &&
             ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
-             (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K) ||
-             ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
-             ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) &&
+             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
+             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
+             ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) &&
             sw->ne[0] == rw->ne[0] && sw->ne[1] == rw->ne[1] &&
             ggml_is_matrix(sw) && ggml_is_contiguous(sw) &&
             sx->type == rx->type && sx->ne[0] == rx->ne[0] && sx->ne[1] == 1 && sx->ne[2] == 1 && sx->ne[3] == 1 &&
@@ -3793,9 +3798,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    if (ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ true)) {
-        ggml_cuda_op_affine_sigmoid_scale(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + 1], cgraph->nodes[i + 3]);
-        return 3;
+    if (const int n_ass = ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ true)) {
+        ggml_cuda_op_affine_sigmoid_scale(*cuda_ctx, cgraph->nodes[i], cgraph->nodes[i + n_ass - 3], cgraph->nodes[i + n_ass - 1]);
+        return n_ass - 1;
     }
 
     {
@@ -3969,9 +3974,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                     std::rotate(cgraph->nodes + i + 1, cgraph->nodes + j, cgraph->nodes + j + 1);
                 }
                 if ((sw->type == rw->type && sw->nb[1] == rw->nb[1]) ||
-                    (rw->type == GGML_TYPE_Q3_K && sw->type == GGML_TYPE_Q4_K) ||
-                    ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
-                    ((rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) {
+                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K) && sw->type == GGML_TYPE_Q4_K) ||
+                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K) && sw->type == GGML_TYPE_Q6_K) ||
+                    ((rw->type == GGML_TYPE_Q2_K || rw->type == GGML_TYPE_Q3_K || rw->type == GGML_TYPE_Q4_K || rw->type == GGML_TYPE_Q6_K) && sw->type == GGML_TYPE_Q8_0)) {
                     add_alloc_deps(i, i + 1);
                     params->add_alloc_dep(params->user_data, cgraph->nodes[i], cgraph->nodes[i + 1]);
                 }
@@ -4399,10 +4404,10 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             }
         }
 
-        // Keep inputs of MUL -> ADD -> SIGMOID -> SCALE alive until SCALE.
-        if (ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ false)) {
-            add_alloc_deps(i, i + 3);
-            i += 3;
+        // Keep inputs of MUL -> [VIEW ->] ADD -> SIGMOID -> SCALE alive until SCALE.
+        if (const int n_ass = ggml_cuda_match_affine_sigmoid_scale(cgraph, i, /*check_runtime=*/ false)) {
+            add_alloc_deps(i, i + n_ass - 1);
+            i += n_ass - 1;
             continue;
         }
 
