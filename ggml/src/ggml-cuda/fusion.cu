@@ -3980,6 +3980,74 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
             break;
         }
     }
+    // Batch-size-independent sibling-MUL_MAT hoist: pull independent quantized MUL_MATs sharing src[1] and src[0]->type
+    // adjacent so ggml_cuda_match_multi_mmvq fuses starved small projections (e.g. wq_a+wkv+attn_comp+indexer_proj).
+    {
+        auto is_multi_cand = [](const ggml_tensor * n) -> bool {
+            if (!n || n->op != GGML_OP_MUL_MAT || !n->src[0] || !n->src[1] || n->view_src) {
+                return false;
+            }
+            const ggml_tensor * s0 = n->src[0];
+            const ggml_tensor * s1 = n->src[1];
+            return ggml_is_quantized(s0->type) && s1->type == GGML_TYPE_F32 && n->type == GGML_TYPE_F32 &&
+                   s0->op == GGML_OP_NONE &&
+                   s0->ne[2] == 1 && s0->ne[3] == 1 && s1->ne[2] == 1 && s1->ne[3] == 1 &&
+                   n->ne[2] == 1 && n->ne[3] == 1 && (s0->ne[1] % 8) == 0 &&
+                   ggml_is_contiguous(s0) && ggml_is_contiguous(s1) && ggml_is_contiguous(n) &&
+                   ggml_get_src_scale(n, 0) == nullptr && ggml_get_op_params_i32(n, 1) == GGML_HINT_NONE;
+        };
+        auto has_trailing_fusion = [&](int idx) -> bool {
+            if (idx + 1 >= cgraph->n_nodes) { return false; }
+            const ggml_tensor * cur = cgraph->nodes[idx];
+            const ggml_tensor * nxt = cgraph->nodes[idx + 1];
+            if ((nxt->op == GGML_OP_SCALE || nxt->op == GGML_OP_ADD || nxt->op == GGML_OP_GLU) &&
+                (nxt->src[0] == cur || nxt->src[1] == cur)) {
+                return true;
+            }
+            if (idx + 2 < cgraph->n_nodes && nxt->op == GGML_OP_MUL_MAT && cgraph->nodes[idx + 2]->op == GGML_OP_GLU) {
+                const ggml_tensor * g = cgraph->nodes[idx + 2];
+                if ((g->src[0] == cur && g->src[1] == nxt) || (g->src[0] == nxt && g->src[1] == cur)) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (int i = 0; i + 2 < cgraph->n_nodes; ++i) {
+            if (!is_multi_cand(cgraph->nodes[i]) || has_trailing_fusion(i)) {
+                continue;
+            }
+            const ggml_tensor * n0 = cgraph->nodes[i];
+            int grp_end = i + 1;
+            while (grp_end < cgraph->n_nodes &&
+                   grp_end - i < ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX &&
+                   is_multi_cand(cgraph->nodes[grp_end]) && !has_trailing_fusion(grp_end) &&
+                   cgraph->nodes[grp_end]->src[1] == n0->src[1] &&
+                   cgraph->nodes[grp_end]->src[0]->type == n0->src[0]->type) {
+                ++grp_end;
+            }
+            const int j_lim = std::min(cgraph->n_nodes, i + 24);
+            for (int j = grp_end; j < j_lim && grp_end - i < ggml_cuda_mm_fusion_args_device::GGML_CUDA_MM_MULTI_MAX; ++j) {
+                const ggml_tensor * nj = cgraph->nodes[j];
+                if (!is_multi_cand(nj) || nj->src[1] != n0->src[1] || nj->src[0]->type != n0->src[0]->type ||
+                    has_trailing_fusion(j)) {
+                    continue;
+                }
+                bool dep = false;
+                for (int k = grp_end; k < j && !dep; ++k) {
+                    const ggml_tensor * nk = cgraph->nodes[k];
+                    if (nk == nj->view_src) { dep = true; break; }
+                    for (int si = 0; si < GGML_MAX_SRC; ++si) {
+                        if (nj->src[si] && nk == nj->src[si]) { dep = true; break; }
+                    }
+                }
+                if (!dep) {
+                    std::rotate(cgraph->nodes + grp_end, cgraph->nodes + j, cgraph->nodes + j + 1);
+                    ++grp_end;
+                }
+            }
+            i = grp_end - 1;
+        }
+    }
     // Keep FFN Mega-Epilogue inputs (moe_experts, ffn_shexp, res_in) live until both outputs (res_add, norm_mul)
     for (int i = 0; i + 8 < cgraph->n_nodes; ++i) {
         if (cgraph->nodes[i]->op != GGML_OP_MUL) {
