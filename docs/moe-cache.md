@@ -26,3 +26,7 @@ From these runs it fits the upload and CPU speeds of the machine, then replays t
 - **Server command:** keep your own arguments (`-t`, `-c`, expert placement, load mode); the speeds and the free device memory depend on them.
 - **`--max-mib N`:** tunes a smaller cache than what fits on the device. The runs in `--out` are reused while the command stays the same, so trying another value is instant.
 - **`--markdown`:** prints Markdown tables to paste in a PR.
+
+## Extended `lossy-qwen4` Reference
+
+For Super-Graph modes, cross-vocab speculative decoding, load-time weight requantization, RDNA4/CUDA kernel fusions, environment variables, and server launch recipes, see [moe-cache-lossy-qwen4.md](moe-cache-lossy-qwen4.md).
