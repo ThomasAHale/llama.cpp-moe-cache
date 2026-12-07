@@ -1,6 +1,6 @@
-# MoE Cache, Super-Graph, Cross-Vocab Speculative Decoding, and Kernel Fusions (`lossy-qwen4`)
+# MoE Cache, Super-Graph, Cross-Vocab Speculative Decoding, and Kernel Fusions (`lossy-b12855`)
 
-This document is the complete technical and operational reference for the `lossy-qwen4` branch of `llama.cpp-moe-cache`, synced with `upstream/master` (`6606b17dd`, including `#33612` host expert pinning, `#33707` 3-op `DSV4_HC_POST` fusion, `#32867` HIP DPP warp prefix sum, and `#33618` negative-ID expert skipping).
+This document is the complete technical and operational reference for the `lossy-b12855` branch of `llama.cpp-moe-cache`, synced with `upstream/master` (`6606b17dd`, including `#33612` host expert pinning, `#33707` 3-op `DSV4_HC_POST` fusion, `#32867` HIP DPP warp prefix sum, and `#33618` negative-ID expert skipping).
 
 All optimizations in this branch are model-agnostic and operate purely from GGUF metadata, tensor shapes, and runtime routing statistics.
 
